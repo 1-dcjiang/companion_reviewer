@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -77,7 +78,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
 
     def __init__(self, ctx):
         super().__init__(ctx)
-        self.logger = ctx.logger
+        # 沿用基类的 logger 兜底（ctx.logger 可能为 None，基类已用 or self.get_logger() 处理）。
         # 锁在首次使用时按当前事件循环懒创建，避免跨循环绑定问题。
         self._lock_instance: Optional[asyncio.Lock] = None
 
@@ -164,6 +165,31 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         return cleaned
 
     @staticmethod
+    def _check_jsonable(value: Any, path: str = "record") -> Optional[str]:
+        """递归校验记录符合 PluginStore 的 JSON 兼容规则。
+
+        与 SDK ``_is_json_value`` 对齐：None / str / int / float / bool、list、
+        dict（键必须为 str）；其余类型判为不可存储，返回带路径的错误说明。
+        """
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return None
+        if isinstance(value, list):
+            for i, item in enumerate(value):
+                err = MemoryGuardrailsPlugin._check_jsonable(item, f"{path}[{i}]")
+                if err:
+                    return err
+            return None
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    return f"{path} 的键必须是字符串: {key!r}"
+                err = MemoryGuardrailsPlugin._check_jsonable(item, f"{path}.{key}")
+                if err:
+                    return err
+            return None
+        return f"{path} 含不支持的类型: {type(value).__name__}"
+
+    @staticmethod
     def _check_anchor(anchor_kind: Any, anchor_id: Any) -> Optional[str]:
         if not isinstance(anchor_kind, str) or not anchor_kind.strip():
             return "anchor_kind 必须是非空字符串（自由标签，不写死枚举）"
@@ -177,7 +203,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         """列举全部侧车记录。
 
         读失败（列举失败）抛 SdkError，由入口转成 Err；单条坏记录跳过且不回写，
-        避免读异常把历史数据清空（S1）。
+        避免读异常把历史数据清空。
         """
         keys_r = await self.store.keys(RECORD_PREFIX)
         if isinstance(keys_r, Err):
@@ -195,6 +221,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         return out
 
     async def _set_record(self, record: Dict[str, Any]) -> None:
+        bad = self._check_jsonable(record)
+        if bad:
+            raise SdkError(bad)
         rid = record["record_id"]
         r = await self.store.set(f"{RECORD_PREFIX}{rid}", record)
         if isinstance(r, Err):
@@ -244,10 +273,10 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
                 "scope": {"type": "string", "description": "作用域标签，必填。"},
                 "milestone": {"type": "boolean", "default": False, "description": "是否为里程碑事件。"},
-                "emotion": {"type": ["string", "null"], "description": "当时主导情绪，仅标注。"},
+                "emotion": {"type": "string", "description": "当时主导情绪，仅标注；可空，不传记为无。"},
                 "steps": {"type": "array", "items": {"type": "object"}, "description": "过程步骤：{ step, blocker, attempt, outcome }。"},
                 "summary": {"type": "string", "description": "轨迹摘要。"},
-                "ttl_until": {"type": ["string", "null"], "description": "保留截止时间（ISO 8601）；null 表示长期保留。"},
+                "ttl_until": {"type": "string", "description": "保留截止时间（ISO 8601）；可空，不传或为空表示长期保留。"},
             },
             "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope"],
         },
@@ -334,7 +363,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 "scope": {"type": "string", "description": "作用域标签，必填。"},
                 "note": {"type": "string", "description": "缺口位置：哪一步含糊、跳步或未表态。"},
                 "source": {"type": "string", "description": "触发判断的原话或上下文片段。"},
-                "ttl_until": {"type": ["string", "null"], "description": "可选 TTL（ISO 8601）；null 长期保留。"},
+                "ttl_until": {"type": "string", "description": "可选 TTL（ISO 8601）；可空，不传或为空表示长期保留。"},
             },
             "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope", "note"],
         },
@@ -416,7 +445,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 "stage": {"type": "string", "enum": list(STAGES), "description": "novice 或 expert。"},
                 "summary": {"type": "string", "description": "该阶段认知表征。"},
                 "anchors": {"type": "array", "items": {"type": "string"}, "description": "额外指向其他本体条目 id 的引用。"},
-                "ttl_until": {"type": ["string", "null"], "description": "可选 TTL（ISO 8601）；null 长期保留。"},
+                "ttl_until": {"type": "string", "description": "可选 TTL（ISO 8601）；可空，不传或为空表示长期保留。"},
             },
             "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope", "stage", "summary"],
         },

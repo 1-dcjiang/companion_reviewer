@@ -56,7 +56,8 @@ memory_guardrails/
 | `purge_anchor` | 清空某锚点（anchor_kind + anchor_id + 作用域）名下侧车记录。 |
 
 定时任务：`prune_expired`（默认 3600s）清理到 TTL 的 trace / gap / snapshot；
-单条坏记录隔离，单条删除失败只记日志并继续，不中断整轮清理。
+单条坏记录隔离，单条删除失败只记日志并继续，不中断整轮清理。定时器随插件
+进程生命周期调度：插件被启动后自动运行，插件停止时随之停止。
 
 生命周期：`startup`（启动兜底打开存储并计数）、`shutdown`。
 
@@ -128,8 +129,12 @@ memory_guardrails/
 - **TTL 规范化**：写入时校验 TTL；naive 时间按 UTC 处理，结尾 `Z` 按 UTC 解析，
   非法值返回 `Err`；prune 对坏 TTL 记录隔离处理。
 - **查询分页**：`limit` 默认 50、上限 50；过滤后按 `created_at` 倒序再切片；
-  `full=false` 时只返回摘要投影，不含 `steps` / `source` 原话。
+  `full=false` 时只返回摘要投影，不含 `steps` / `source` 原话；`full=true` 返回
+  完整记录（含 `steps` / `source`），供受控场景调取。
 - **步骤裁剪**：写入时裁剪 `steps` 内字符串字段长度，避免单条 steps 过大。
+- **可序列化预检**：写入前递归校验记录符合 PluginStore 的 JSON 兼容规则
+  （None / str / int / float / bool、list、dict 且键为 str）；不可序列化内容
+  （如 set、自定义对象）在入口层即返回 `Err`，不落到存储。
 
 ## 六、接入前待在当前代码复核的项
 
@@ -147,8 +152,9 @@ memory_guardrails/
 ## 七、验证状态
 
 - 入口 `__init__.py` 已通过 `python -m py_compile` 语法检查；仓库 `.venv` 内
-  12 个确定性单元测试全部通过（含作用域隔离、并发写不丢、并发同阶段快照收敛、
-  读失败不清空、跨域删除拒绝、TTL 解析等用例）。
+  19 个确定性单元测试全部通过（含作用域隔离、并发写不丢、并发同阶段快照收敛、
+  读失败不清空、跨域删除拒绝、TTL 解析、完整字段返回、锚点校验、步骤裁剪、
+  emotion 归一、retained 标记、过期清理、不可序列化内容拒绝等用例）。
 - 尚未在本体宿主内做端到端联调；锚点存在性校验、本体状态联动（条目被合并 / 归档 /
   抑制后侧车孤儿清理）留待接入通道后补充。
 - 本版每条记录独立存储键；早期单 key `sidecar_records` 结构未做迁移，0.1.0

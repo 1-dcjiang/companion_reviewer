@@ -329,3 +329,142 @@ async def test_purge_anchor_scoped() -> None:
 
     group_left = await plugin.list_records(scope="group")
     assert group_left.value["count"] == 1
+
+
+@pytest.mark.plugin_unit
+async def test_full_return_contains_steps_and_source() -> None:
+    """full=True 时返回完整字段，含 steps / source 原话。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1",
+        steps=[{"step": "试了一次", "outcome": "失败"}], summary="轨迹", **PRIVATE,
+    )
+    await plugin.record_gap(
+        anchor_kind="fact", anchor_id="a1", note="跳步", source="当时原话片段", **PRIVATE,
+    )
+
+    listing = await plugin.list_records(scope="private", full=True)
+    assert listing.is_ok()
+    by_kind = {r["record_kind"]: r for r in listing.value["records"]}
+
+    trace = by_kind["trace"]
+    assert trace["process_trace"]["steps"] == [{"step": "试了一次", "outcome": "失败"}]
+    gap = by_kind["gap"]
+    assert gap["remember_gap"]["source"] == "当时原话片段"
+
+
+@pytest.mark.plugin_unit
+async def test_anchor_validation_rejects_empty() -> None:
+    """锚点为空返回 Err，不写入。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    bad_kind = await plugin.record_trace(anchor_kind="", anchor_id="a1", summary="x", **PRIVATE)
+    bad_id = await plugin.record_trace(anchor_kind="fact", anchor_id="", summary="x", **PRIVATE)
+    assert bad_kind.is_err()
+    assert bad_id.is_err()
+
+    listing = await plugin.list_records(scope="private")
+    assert listing.value["count"] == 0
+
+
+@pytest.mark.plugin_unit
+async def test_steps_long_field_truncated() -> None:
+    """steps 内超长字符串被裁剪到字段长度上限。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    long_text = "字" * 250
+    saved = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1", steps=[{"step": long_text}], **PRIVATE,
+    )
+    assert saved.is_ok()
+
+    listing = await plugin.list_records(scope="private", full=True)
+    record = listing.value["records"][0]
+    step = record["process_trace"]["steps"][0]
+    assert len(step["step"]) == 200
+
+
+@pytest.mark.plugin_unit
+async def test_emotion_non_string_normalized_to_none() -> None:
+    """emotion 非字符串归一为 None，不报错。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    saved = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1", emotion=123, **PRIVATE,
+    )
+    assert saved.is_ok()
+
+    listing = await plugin.list_records(scope="private", full=True)
+    record = listing.value["records"][0]
+    assert record["process_trace"]["emotion"] is None
+
+
+@pytest.mark.plugin_unit
+async def test_retained_flag() -> None:
+    """里程碑或长期保留记 retained=True；非里程碑且有 TTL 记 retained=False。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    milestone = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="m", milestone=True, summary="里程碑", **PRIVATE,
+    )
+    long_term = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="l", summary="长期", **PRIVATE,
+    )
+    ttl = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="t", summary="短期",
+        ttl_until="2000-01-01T00:00:00", **PRIVATE,
+    )
+    assert milestone.is_ok() and long_term.is_ok() and ttl.is_ok()
+
+    listing = await plugin.list_records(scope="private", full=True)
+    retained = {r["anchor_id"]: r["process_trace"]["retained"] for r in listing.value["records"]}
+    assert retained["m"] is True
+    assert retained["l"] is True
+    assert retained["t"] is False
+
+
+@pytest.mark.plugin_unit
+async def test_prune_removes_expired_record() -> None:
+    """已过期记录被 prune 删除，未过期保留。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    expired = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="exp", summary="过期",
+        ttl_until="2000-01-01T00:00:00", **PRIVATE,
+    )
+    fresh = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="fresh", summary="未过期", **PRIVATE,
+    )
+    assert expired.is_ok() and fresh.is_ok()
+
+    pruned = await plugin.prune_expired()
+    assert pruned.is_ok()
+    assert pruned.value["removed"] == 1
+
+    listing = await plugin.list_records(scope="private")
+    assert listing.value["count"] == 1
+    assert listing.value["records"][0]["anchor_id"] == "fresh"
+
+
+@pytest.mark.plugin_unit
+async def test_non_jsonable_steps_rejected() -> None:
+    """steps 含不可序列化内容（如 set）时写入被拒，不落到存储。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    result = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1",
+        steps=[{"step": "x", "tags": {"a", "b"}}], **PRIVATE,
+    )
+    assert result.is_err()
+
+    listing = await plugin.list_records(scope="private")
+    assert listing.value["count"] == 0
+
