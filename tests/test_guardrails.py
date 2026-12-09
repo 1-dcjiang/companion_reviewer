@@ -12,8 +12,7 @@ import pathlib
 from typing import Any, Dict, Optional
 
 import pytest
-
-from plugin.sdk.plugin import Ok, Err, SdkError
+from plugin.sdk.plugin import Err, Ok, SdkError
 
 _HERE = pathlib.Path(__file__).resolve().parent.parent
 _SPEC = importlib.util.spec_from_file_location("memory_guardrails", _HERE / "__init__.py")
