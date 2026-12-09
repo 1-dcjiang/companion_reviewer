@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.pytest_cache/
 
 # 插件运行时数据（侧车存储 / 本地库）
 store.db

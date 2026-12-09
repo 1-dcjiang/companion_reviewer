@@ -9,15 +9,13 @@
 撞车边界（务必遵守）：
 
 1. **不写本体条目**：本插件只读写自己的 PluginStore 侧车记录，不调用本体
-   fact / reflection / persona 的写入口，也不向本体条目挂附加字段。本体条目按
-   显式字段白名单构造，未知附加键不进入条目结构。
+   fact / reflection / persona 的写入口，也不向本体条目挂附加字段。
 2. **不重造本体内核**：三态反馈、证据 / 置信打分、精炼合并、时间归档、召回
    分桶、来源标记均由本体负责，本插件不重复实现。
 3. **字段不撞名**：不新建 ``feedback_state`` / ``confidence`` / ``anchor_links``
    之类字段；与本体的关联只存本体条目 id，不复制条目正文。条目 id 的真实格式
    以本体代码为准，这里不写死前缀。
-4. **只读参考**：需要参考本体记忆时只读 ``bus.memory`` 快照；不要绕本体写入口
-   去改本体存储。
+4. **不绕本体写存储**：除自己的 PluginStore 外，不调用任何改本体存储的入口。
 """
 
 from __future__ import annotations
@@ -48,6 +46,7 @@ MAX_STEPS = 20
 MAX_TEXT_LEN = 2000
 MAX_LIST_ITEMS = 50
 DEFAULT_LIMIT = 50
+MAX_STEP_FIELD_LEN = 200
 
 
 def _now_iso() -> str:
@@ -55,13 +54,16 @@ def _now_iso() -> str:
 
 
 def _parse_ttl(value: Optional[str]) -> Tuple[Optional[datetime], Optional[str]]:
-    """解析 TTL；naive 时间按 UTC 处理，非法值返回错误信息。"""
+    """解析 TTL；naive 时间按 UTC 处理，``Z`` 结尾按 UTC，非法值返回错误信息。"""
     if value is None or value == "":
         return None, None
     if not isinstance(value, str):
         return None, "ttl_until 必须是 ISO 8601 字符串"
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(value)
+        dt = datetime.fromisoformat(text)
     except (ValueError, TypeError):
         return None, "ttl_until 不是合法 ISO 8601 时间"
     if dt.tzinfo is None:
@@ -76,8 +78,14 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
     def __init__(self, ctx):
         super().__init__(ctx)
         self.logger = ctx.logger
-        # 跨 await 的读改写互斥；线程锁无法保护跨 await 的临界区。
-        self._rw_lock = asyncio.Lock()
+        # 锁在首次使用时按当前事件循环懒创建，避免跨循环绑定问题。
+        self._lock_instance: Optional[asyncio.Lock] = None
+
+    @property
+    def _rw_lock(self) -> asyncio.Lock:
+        if getattr(self, "_lock_instance", None) is None:
+            self._lock_instance = asyncio.Lock()
+        return self._lock_instance
 
     # ── 入参校验 ──
 
@@ -132,6 +140,28 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             if not isinstance(item, dict):
                 return None, f"{field} 元素必须是对象"
         return value, None
+
+    @staticmethod
+    def _check_scope(subject_kind: Any, subject_id: Any, scope: Any
+                     ) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+        """作用域三字段必填且为非空字符串。"""
+        out: Dict[str, str] = {}
+        for field, value in (("subject_kind", subject_kind), ("subject_id", subject_id), ("scope", scope)):
+            if not isinstance(value, str) or not value.strip():
+                return None, f"{field} 必填且必须是非空字符串"
+            out[field] = value.strip()
+        return out, None
+
+    @staticmethod
+    def _sanitize_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """裁剪步骤对象内字符串字段长度，避免单条 steps 过大。"""
+        cleaned: List[Dict[str, Any]] = []
+        for item in steps:
+            cleaned.append({
+                key: (value[:MAX_STEP_FIELD_LEN] if isinstance(value, str) else value)
+                for key, value in item.items()
+            })
+        return cleaned
 
     @staticmethod
     def _check_anchor(anchor_kind: Any, anchor_id: Any) -> Optional[str]:
@@ -203,24 +233,23 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         name="登记学习轨迹",
         description=(
             "登记一条认知形成过程（卡点、尝试、教训、总结）。过程信息存于插件侧车，"
-            "不写入本体记忆条目。emotion 仅作标注、不参与保留决策；里程碑或未设 TTL "
-            "的轨迹保留完整 steps，其余按摘要保留。"
+            "不写入本体记忆条目。emotion 仅作标注、不参与保留决策；作用域三字段必填。"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "anchor_kind": {"type": "string", "description": "关联的本体条目类型（自由标签，以本体为准）。"},
                 "anchor_id": {"type": "string", "description": "关联的本体条目 id，格式以本体代码为准。"},
-                "subject_kind": {"type": ["string", "null"], "description": "作用域主体类型（私聊 / 群聊 / 主题）。"},
-                "subject_id": {"type": ["string", "null"], "description": "作用域主体 id。"},
-                "scope": {"type": ["string", "null"], "description": "作用域标签。"},
+                "subject_kind": {"type": "string", "description": "作用域主体类型（私聊 / 群聊 / 主题），必填。"},
+                "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
+                "scope": {"type": "string", "description": "作用域标签，必填。"},
                 "milestone": {"type": "boolean", "default": False, "description": "是否为里程碑事件。"},
                 "emotion": {"type": ["string", "null"], "description": "当时主导情绪，仅标注。"},
                 "steps": {"type": "array", "items": {"type": "object"}, "description": "过程步骤：{ step, blocker, attempt, outcome }。"},
                 "summary": {"type": "string", "description": "轨迹摘要。"},
                 "ttl_until": {"type": ["string", "null"], "description": "保留截止时间（ISO 8601）；null 表示长期保留。"},
             },
-            "required": ["anchor_kind", "anchor_id"],
+            "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope"],
         },
         llm_result_fields=["record_id", "record_kind"],
     )
@@ -241,20 +270,25 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         err = self._check_anchor(anchor_kind, anchor_id)
         if err:
             return Err(SdkError(err))
+        scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
+        if err:
+            return Err(SdkError(err))
         summary, err = self._check_str(summary, "summary")
         if err:
             return Err(SdkError(err))
         steps, err = self._check_dict_list(steps, "steps", max_items=MAX_STEPS)
         if err:
             return Err(SdkError(err))
+        steps = self._sanitize_steps(steps)
         ttl_dt, err = _parse_ttl(ttl_until)
         if err:
             return Err(SdkError(err))
         milestone = self._check_bool(milestone)
+        emotion_value = emotion if isinstance(emotion, str) and emotion.strip() else None
 
         trace = {
             "milestone": milestone,
-            "emotion": emotion if isinstance(emotion, str) else None,
+            "emotion": emotion_value,
             "steps": steps,
             "summary": summary,
             "ttl_until": ttl_dt.isoformat() if ttl_dt else None,
@@ -265,9 +299,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             "anchor_kind": anchor_kind.strip(),
             "anchor_id": anchor_id.strip(),
             "record_kind": "trace",
-            "subject_kind": subject_kind,
-            "subject_id": subject_id,
-            "scope": scope,
+            "subject_kind": scope_fields["subject_kind"],
+            "subject_id": scope_fields["subject_id"],
+            "scope": scope_fields["scope"],
             "process_trace": trace,
             "remember_gap": None,
             "stage_snapshot": None,
@@ -295,14 +329,14 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             "properties": {
                 "anchor_kind": {"type": "string"},
                 "anchor_id": {"type": "string"},
-                "subject_kind": {"type": ["string", "null"]},
-                "subject_id": {"type": ["string", "null"]},
-                "scope": {"type": ["string", "null"]},
+                "subject_kind": {"type": "string", "description": "作用域主体类型，必填。"},
+                "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
+                "scope": {"type": "string", "description": "作用域标签，必填。"},
                 "note": {"type": "string", "description": "缺口位置：哪一步含糊、跳步或未表态。"},
                 "source": {"type": "string", "description": "触发判断的原话或上下文片段。"},
                 "ttl_until": {"type": ["string", "null"], "description": "可选 TTL（ISO 8601）；null 长期保留。"},
             },
-            "required": ["anchor_kind", "anchor_id", "note"],
+            "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope", "note"],
         },
         llm_result_fields=["record_id", "record_kind"],
     )
@@ -319,6 +353,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         **_,
     ):
         err = self._check_anchor(anchor_kind, anchor_id)
+        if err:
+            return Err(SdkError(err))
+        scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
         note, err = self._check_str(note, "note", required=True)
@@ -343,9 +380,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             "anchor_kind": anchor_kind.strip(),
             "anchor_id": anchor_id.strip(),
             "record_kind": "gap",
-            "subject_kind": subject_kind,
-            "subject_id": subject_id,
-            "scope": scope,
+            "subject_kind": scope_fields["subject_kind"],
+            "subject_id": scope_fields["subject_id"],
+            "scope": scope_fields["scope"],
             "process_trace": None,
             "remember_gap": gap,
             "stage_snapshot": None,
@@ -373,15 +410,15 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             "properties": {
                 "anchor_kind": {"type": "string"},
                 "anchor_id": {"type": "string"},
-                "subject_kind": {"type": ["string", "null"]},
-                "subject_id": {"type": ["string", "null"]},
-                "scope": {"type": ["string", "null"]},
+                "subject_kind": {"type": "string", "description": "作用域主体类型，必填。"},
+                "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
+                "scope": {"type": "string", "description": "作用域标签，必填。"},
                 "stage": {"type": "string", "enum": list(STAGES), "description": "novice 或 expert。"},
                 "summary": {"type": "string", "description": "该阶段认知表征。"},
                 "anchors": {"type": "array", "items": {"type": "string"}, "description": "额外指向其他本体条目 id 的引用。"},
                 "ttl_until": {"type": ["string", "null"], "description": "可选 TTL（ISO 8601）；null 长期保留。"},
             },
-            "required": ["anchor_kind", "anchor_id", "stage", "summary"],
+            "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope", "stage", "summary"],
         },
         llm_result_fields=["record_id", "record_kind"],
     )
@@ -399,6 +436,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         **_,
     ):
         err = self._check_anchor(anchor_kind, anchor_id)
+        if err:
+            return Err(SdkError(err))
+        scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
         if stage not in STAGES:
@@ -425,9 +465,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             "anchor_kind": anchor_kind.strip(),
             "anchor_id": anchor_id.strip(),
             "record_kind": "snapshot",
-            "subject_kind": subject_kind,
-            "subject_id": subject_id,
-            "scope": scope,
+            "subject_kind": scope_fields["subject_kind"],
+            "subject_id": scope_fields["subject_id"],
+            "scope": scope_fields["scope"],
             "process_trace": None,
             "remember_gap": None,
             "stage_snapshot": snapshot,
@@ -436,17 +476,22 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         }
         try:
             async with self._rw_lock:
-                # 同一锚点（含 anchor_kind）同一阶段只留最新快照，早期态不被覆盖。
+                # 先写新快照，成功后再删同锚点 + 同作用域 + 同阶段的旧快照；
+                # 避免先删后写在中间失败时连旧快照一起丢。
+                await self._set_record(record)
                 existing = await self._iter_records()
                 for old_key, old in existing:
                     if (
                         old.get("anchor_kind") == record["anchor_kind"]
                         and old.get("anchor_id") == record["anchor_id"]
                         and old.get("record_kind") == "snapshot"
+                        and old.get("subject_kind") == record["subject_kind"]
+                        and old.get("subject_id") == record["subject_id"]
+                        and old.get("scope") == record["scope"]
                         and (old.get("stage_snapshot") or {}).get("stage") == stage
+                        and old.get("record_id") != record["record_id"]
                     ):
                         await self._delete_record_by_key(old_key)
-                await self._set_record(record)
         except SdkError as exc:
             return Err(SdkError(str(exc)))
         return Ok({"record_id": record["record_id"], "record_kind": "snapshot"})
@@ -519,44 +564,83 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 continue
             if record_kind and record.get("record_kind") != record_kind:
                 continue
+            # scope 是主作用域键：未传只返回空作用域记录（隐私硬规则）；
+            # subject_kind / subject_id 是细分主体：未传不过滤。
+            if not self._scope_match(record, "scope", scope):
+                continue
             if subject_kind and record.get("subject_kind") != subject_kind:
                 continue
             if subject_id and record.get("subject_id") != subject_id:
-                continue
-            if scope and record.get("scope") != scope:
                 continue
             if stage and (record.get("stage_snapshot") or {}).get("stage") != stage:
                 continue
             filtered.append(record)
 
+        # 按创建时间倒序，分页取最新的 N 条。
+        filtered.sort(key=lambda r: r.get("created_at") or "", reverse=True)
         page = filtered[offset:offset + limit]
         records = [self._summary(r) for r in page] if not full else page
         return Ok({"count": len(filtered), "records": records})
+
+    @staticmethod
+    def _scope_match(record: Dict[str, Any], field: str, requested: Optional[str]) -> bool:
+        """主作用域匹配：传入了就等值过滤；未传则只返回该字段为空的记录。"""
+        actual = record.get(field)
+        if requested:
+            return actual == requested
+        return actual is None or actual == ""
 
     # ── 入口：删除 / 清理 ──
 
     @plugin_entry(
         id="delete_record",
         name="删除单条侧车记录",
-        description="按 record_id 删除一条侧车记录；不影响本体条目。",
+        description="按 record_id 删除一条侧车记录；需与记录作用域一致，不影响本体条目。",
         input_schema={
             "type": "object",
-            "properties": {"record_id": {"type": "string"}},
-            "required": ["record_id"],
+            "properties": {
+                "record_id": {"type": "string"},
+                "subject_kind": {"type": "string", "description": "记录所属作用域主体类型。"},
+                "subject_id": {"type": "string", "description": "记录所属作用域主体 id。"},
+                "scope": {"type": "string", "description": "记录所属作用域标签。"},
+            },
+            "required": ["record_id", "subject_kind", "subject_id", "scope"],
         },
         llm_result_fields=["deleted"],
     )
-    async def delete_record(self, record_id: Any, **_):
+    async def delete_record(
+        self,
+        record_id: Any,
+        subject_kind: Any = None,
+        subject_id: Any = None,
+        scope: Any = None,
+        **_,
+    ):
         if not isinstance(record_id, str) or not record_id.strip():
             return Err(SdkError("record_id 不能为空"))
+        scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
+        if err:
+            return Err(SdkError(err))
         key = f"{RECORD_PREFIX}{record_id.strip()}"
         try:
             async with self._rw_lock:
+                existing = await self._iter_records()
+                match = next(
+                    ((k, r) for k, r in existing if k == key),
+                    None,
+                )
+                if match is None:
+                    return Err(SdkError(f"未找到记录: {record_id}"))
+                _, record = match
+                if not (
+                    record.get("subject_kind") == scope_fields["subject_kind"]
+                    and record.get("subject_id") == scope_fields["subject_id"]
+                    and record.get("scope") == scope_fields["scope"]
+                ):
+                    return Err(SdkError("记录作用域不匹配，拒绝跨作用域删除"))
                 r = await self.store.delete(key)
             if isinstance(r, Err):
                 return Err(SdkError(f"删除失败: {r.error}"))
-            if not r.value:
-                return Err(SdkError(f"未找到记录: {record_id}"))
         except SdkError as exc:
             return Err(SdkError(str(exc)))
         return Ok({"deleted": record_id.strip()})
@@ -564,19 +648,33 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
     @plugin_entry(
         id="purge_anchor",
         name="清空某锚点的侧车记录",
-        description="删除某本体条目（anchor_kind + anchor_id）名下全部侧车记录；不影响本体条目。",
+        description="删除某本体条目（anchor_kind + anchor_id + 作用域）名下全部侧车记录；不影响本体条目。",
         input_schema={
             "type": "object",
             "properties": {
                 "anchor_kind": {"type": "string"},
                 "anchor_id": {"type": "string"},
+                "subject_kind": {"type": "string", "description": "作用域主体类型，必填。"},
+                "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
+                "scope": {"type": "string", "description": "作用域标签，必填。"},
             },
-            "required": ["anchor_kind", "anchor_id"],
+            "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope"],
         },
         llm_result_fields=["purged"],
     )
-    async def purge_anchor(self, anchor_kind: Any, anchor_id: Any, **_):
+    async def purge_anchor(
+        self,
+        anchor_kind: Any,
+        anchor_id: Any,
+        subject_kind: Any = None,
+        subject_id: Any = None,
+        scope: Any = None,
+        **_,
+    ):
         err = self._check_anchor(anchor_kind, anchor_id)
+        if err:
+            return Err(SdkError(err))
+        scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
         try:
@@ -586,6 +684,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                     (key, record) for key, record in existing
                     if record.get("anchor_kind") == anchor_kind.strip()
                     and record.get("anchor_id") == anchor_id.strip()
+                    and record.get("subject_kind") == scope_fields["subject_kind"]
+                    and record.get("subject_id") == scope_fields["subject_id"]
+                    and record.get("scope") == scope_fields["scope"]
                 ]
                 for key, _ in targets:
                     await self._delete_record_by_key(key)
@@ -610,13 +711,15 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                             continue
                         expires_at, parse_err = _parse_ttl(ttl)
                         if parse_err or expires_at is None:
-                            # 坏 TTL 记录隔离：不删、不抛。
+                            self.logger.warning("跳过坏 TTL 侧车记录 key={}: {}", key, parse_err)
                             continue
                         if expires_at < now:
-                            await self._delete_record_by_key(key)
-                            removed += 1
-                    except SdkError:
-                        raise
+                            # 单条删除失败只记日志并继续，不中断整轮清理。
+                            try:
+                                await self._delete_record_by_key(key)
+                                removed += 1
+                            except SdkError as del_exc:
+                                self.logger.warning("删除过期记录失败 key={}: {}", key, del_exc)
                     except Exception as exc:  # noqa: BLE001 - 单条坏记录隔离
                         self.logger.warning("跳过坏侧车记录 key={}: {}", key, exc)
                         continue

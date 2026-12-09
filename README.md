@@ -15,25 +15,28 @@
 | 精炼合并、归档、去重 | 本体反思 / 合成链路 |
 | 召回分桶、来源标记 | 本体召回与持久化 |
 
-**写入边界（主要路径已回读本体代码核实）：**
+**写入边界（可核实部分）：**
 
-1. **不写本体条目**：本插件只读写自己的 PluginStore（SQLite KV），不调用本体
-   fact / reflection / persona 的写入口，也不向本体条目挂附加字段。本体条目按
-   显式字段白名单构造，未知附加键不进入条目结构。
-2. **关联只存 id**：侧车记录与本体条目之间只存本体条目 id（`anchor_id`），不复制
-   条目正文；条目的真实 id 格式以本体代码为准，插件不写死前缀。
+1. **不写本体条目**：本插件只读写自己的 PluginStore（KV 存储），不调用本体
+   fact / reflection / persona 的写入口，也不向本体条目挂附加字段。
+2. **关联只存 id**：侧车记录与本体条目之间只存本体条目 id（`anchor_id`），
+   不复制条目正文；条目的真实 id 格式以本体代码为准，插件不写死前缀。
 3. **字段不撞名**：不新建 `feedback_state` / `confidence` / `anchor_links` 等
    内核字段；记录类型用 `record_kind`，避免与 SDK 适配层的 `kind` 同名不同义。
-4. **只读参考**：需要参考本体记忆时只读 `bus.memory` 快照；不绕本体写入口去改
-   本体存储。
+
+> 说明：本体条目构造时是否做字段白名单、未知键是静默丢弃还是拒绝，属于宿主侧
+> 行为，本插件不依赖该行为做写入；需要在联调前对照当前本体代码核实。
 
 ## 二、目录结构
 
 ```
 memory_guardrails/
-├── plugin.toml      # 插件清单（SDK v2）
-├── __init__.py      # 入口类 MemoryGuardrailsPlugin
-└── README.md        # 本说明
+├── plugin.toml          # 插件清单（SDK v2）
+├── __init__.py          # 入口类 MemoryGuardrailsPlugin
+├── README.md            # 本说明
+├── pytest.ini            # pytest 配置（asyncio_mode=auto）
+└── tests/
+    └── test_guardrails.py   # 确定性单元测试
 ```
 
 安装：把整个目录拷贝到本体仓库的 `plugin/plugins/memory_guardrails/`，
@@ -41,17 +44,21 @@ memory_guardrails/
 
 ## 三、对外入口（plugin_entry）
 
+共 **6 个**业务入口，另注册 1 个定时器：
+
 | 入口 id | 作用 |
 | --- | --- |
 | `record_trace` | 登记学习轨迹（卡点、尝试、教训、里程碑、情绪标注、TTL）。 |
 | `record_gap` | 登记复述缺口（含糊 / 跳步 / 未表态），附触发片段；可选 TTL。 |
-| `record_snapshot` | 登记新手态 / 成熟态快照；同锚点同阶段只留最新，早期态不被覆盖。 |
+| `record_snapshot` | 登记新手态 / 成熟态快照；同锚点 + 同作用域 + 同阶段只留最新。 |
 | `list_records` | 按锚点 / 类型 / 阶段 / **作用域**筛选；带分页与摘要投影，默认不含原话。 |
-| `delete_record` | 按 record_id 删除单条侧车记录。 |
-| `purge_anchor` | 清空某锚点（anchor_kind + anchor_id）名下全部侧车记录。 |
+| `delete_record` | 按 record_id 删除单条侧车记录；需核对作用域，跨域拒绝。 |
+| `purge_anchor` | 清空某锚点（anchor_kind + anchor_id + 作用域）名下侧车记录。 |
 
 定时任务：`prune_expired`（默认 3600s）清理到 TTL 的 trace / gap / snapshot；
-坏记录逐条隔离，不影响其余记录。
+单条坏记录隔离，单条删除失败只记日志并继续，不中断整轮清理。
+
+生命周期：`startup`（启动兜底打开存储并计数）、`shutdown`。
 
 ## 四、侧车记录 schema（存于插件自有存储）
 
@@ -93,25 +100,40 @@ memory_guardrails/
 }
 ```
 
-**作用域（S5）**：写入时带上 `subject_kind` / `subject_id` / `scope` 三个平铺
-字段；`list_records` 必须按作用域过滤，避免群聊里写下的缺口和原话在私聊被查出
-返给 LLM。锚点类型、阶段取值为示例，接入当前代码前按本体真实结构复核。
+### 作用域规则（隐私隔离）
+
+- **写入必填**：`subject_kind` / `subject_id` / `scope` 三个平铺字段均为非空
+  字符串，缺任一返回 `Err`。
+- **查询隔离**：`list_records` 未传 `scope` 时只返回空作用域记录；传入 `scope`
+  后按等值过滤。`subject_kind` / `subject_id` 为可选细分，未传不过滤。避免群聊
+  里写下的缺口和原话在私聊被查出返给 LLM。
+- **删除 / 清理核对作用域**：`delete_record` 与 `purge_anchor` 都必须带作用域，
+  记录作用域与传入不一致时拒绝跨作用域删除。
+- 锚点类型、阶段取值为示例，接入当前代码前按本体真实结构复核。
+
+### 阶段快照去重
+
+- 去重键：`anchor_kind + anchor_id + record_kind + stage + subject_kind +
+  subject_id + scope`，同锚点不同作用域互不覆盖。
+- 临界区内**先写新快照，成功后再删**同锚点 + 同作用域 + 同阶段的旧快照；避免
+  先删后写在中间失败时连旧快照一起丢。
 
 ## 五、数据可靠性说明
 
-- **读失败不清空（S1）**：列举 / 读取失败时入口返回 `Err`，不降级成空列表再覆盖
+- **读失败不清空**：列举 / 读取失败时入口返回 `Err`，不降级成空列表再覆盖
   写回；单条坏记录跳过且不回写。
-- **读改写互斥（S2）**：写入口与列举在 `asyncio.Lock` 临界区内完成；每条记录独立
-  存储键，prune 基于列举结果逐条删除，不整表重写，避免后写覆盖先写。
-- **TTL 规范化（S6）**：写入时校验 TTL，naive 时间按 UTC 处理，非法值返回 `Err`；
-  prune 对坏 TTL 记录隔离处理。
-- **查询分页（S8）**：`limit` 默认 50、上限 50；`full=false` 时只返回摘要投影，
-  不含 `steps` / `source` 原话。
+- **读改写互斥**：写入口与列举在 `asyncio.Lock` 临界区内完成；锁按属性懒创建，
+  避免跨事件循环绑定问题。每条记录独立存储键，prune 基于列举结果逐条删除，
+  不整表重写，避免后写覆盖先写。
+- **TTL 规范化**：写入时校验 TTL；naive 时间按 UTC 处理，结尾 `Z` 按 UTC 解析，
+  非法值返回 `Err`；prune 对坏 TTL 记录隔离处理。
+- **查询分页**：`limit` 默认 50、上限 50；过滤后按 `created_at` 倒序再切片；
+  `full=false` 时只返回摘要投影，不含 `steps` / `source` 原话。
+- **步骤裁剪**：写入时裁剪 `steps` 内字符串字段长度，避免单条 steps 过大。
 
 ## 六、接入前待在当前代码复核的项
 
-以下来自本体撞车 / 深审清单，未在当前主仓定位到对应常量 / 路由，落地联调前需
-重新核实：
+以下未在当前主仓定位到对应常量 / 路由，落地联调前需重新核实：
 
 - 证据强化封顶常量（名称、取值、读写位置）。
 - 长期记忆同步导出白名单，`supersedes` / `superseded_by` / `covered_fact_ids` 等
@@ -124,7 +146,10 @@ memory_guardrails/
 
 ## 七、验证状态
 
-- 入口 `__init__.py` 已通过 `python -m py_compile` 语法检查，并在仓库 `.venv`
-  完成真实导入：类加载、装饰器注册无误（2 生命周期、7 入口、1 定时器）。
+- 入口 `__init__.py` 已通过 `python -m py_compile` 语法检查；仓库 `.venv` 内
+  12 个确定性单元测试全部通过（含作用域隔离、并发写不丢、并发同阶段快照收敛、
+  读失败不清空、跨域删除拒绝、TTL 解析等用例）。
 - 尚未在本体宿主内做端到端联调；锚点存在性校验、本体状态联动（条目被合并 / 归档 /
   抑制后侧车孤儿清理）留待接入通道后补充。
+- 本版每条记录独立存储键；早期单 key `sidecar_records` 结构未做迁移，0.1.0
+  未联调，如需兼容历史数据需在接入前补一次性迁移。
