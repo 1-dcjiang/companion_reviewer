@@ -6,6 +6,9 @@ __pycache__/
 venv/
 .pytest_cache/
 
+# 依赖同步产物（由 neko-plugin sync 生成，不入库）
+vendor/
+
 # 插件运行时数据（侧车存储 / 本地库）
 store.db
 *.db
@@ -17,6 +20,5 @@ store.db
 
 # 编辑器 / 系统
 .idea/
-.vscode/
 .DS_Store
 Thumbs.db
