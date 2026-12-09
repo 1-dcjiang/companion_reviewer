@@ -1,0 +1,21 @@
+[plugin]
+id = "memory_guardrails"
+name = "记忆护栏"
+description = "记忆过程轨迹、复述缺口与阶段快照的侧车记录层。只存插件自己的独立存储，以本体条目 id 关联，不写本体记忆条目、不重造本体记忆内核。"
+short_description = "Sidecar layer for learning traces, consolidation gaps and stage snapshots. Does not write host memory entries."
+version = "0.1.0"
+entry = "plugin.plugins.memory_guardrails:MemoryGuardrailsPlugin"
+
+[plugin.author]
+name = "N.E.K.O"
+
+[plugin.sdk]
+recommended = ">=0.1.0,<0.2.0"
+supported = ">=0.1.0,<0.3.0"
+
+[plugin_runtime]
+enabled = true
+auto_start = false
+
+[plugin.store]
+enabled = true
