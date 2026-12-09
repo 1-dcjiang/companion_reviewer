@@ -7,7 +7,7 @@ version = "0.1.0"
 entry = "plugin.plugins.memory_guardrails:MemoryGuardrailsPlugin"
 
 [plugin.author]
-name = "N.E.K.O"
+name = "1-dcjiang"
 
 [plugin.sdk]
 recommended = ">=0.1.0,<0.2.0"
