@@ -19,3 +19,7 @@ auto_start = false
 
 [plugin.store]
 enabled = true
+
+# review_recent 直读最近对话；review_dialogue 传参路径不依赖该权限。
+[permissions.ask."plugin_sdk.main_agent.conversations:read"]
+reason = { zh-CN = "审校时读取最近对话，仅本轮内存使用，不落盘、不存对话副本。", en = "Read recent dialogue for review; used in memory only this round, never persisted or copied." }
