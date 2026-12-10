@@ -6,5 +6,5 @@ def test_plugin_manifest_exists() -> None:
     manifest = root / "plugin.toml"
     assert manifest.is_file()
     text = manifest.read_text(encoding="utf-8")
-    assert 'id = "memory_guardrails"' in text
-    assert 'entry = "plugin.plugins.memory_guardrails:MemoryGuardrailsPlugin"' in text
+    assert 'id = "companion_reviewer"' in text
+    assert 'entry = "plugin.plugins.companion_reviewer:CompanionReviewerPlugin"' in text

@@ -1,7 +1,7 @@
-"""记忆护栏插件确定性单元测试。
+"""陪伴角色审校插件确定性单元测试。
 
 运行前提：在本体仓库环境内，`plugin.sdk.plugin` 可导入。插件目录拷贝到
-`plugin/plugins/memory_guardrails/` 后，随仓库 pytest 一起执行。
+`plugin/plugins/companion_reviewer/` 后，随仓库 pytest 一起执行。
 """
 
 from __future__ import annotations
@@ -15,10 +15,10 @@ import pytest
 from plugin.sdk.plugin import Err, Ok, SdkError
 
 _HERE = pathlib.Path(__file__).resolve().parent.parent
-_SPEC = importlib.util.spec_from_file_location("memory_guardrails", _HERE / "__init__.py")
+_SPEC = importlib.util.spec_from_file_location("companion_reviewer", _HERE / "__init__.py")
 _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
-MemoryGuardrailsPlugin = _MOD.MemoryGuardrailsPlugin
+CompanionReviewerPlugin = _MOD.CompanionReviewerPlugin
 
 PRIVATE = dict(subject_kind="private", subject_id="u1", scope="private")
 GROUP = dict(subject_kind="group", subject_id="g1", scope="group")
@@ -102,8 +102,8 @@ class _FailingDeleteStore(_Store):
         return Err(SdkError("simulated delete failure"))
 
 
-def _plugin(store: _Store) -> MemoryGuardrailsPlugin:
-    plugin = MemoryGuardrailsPlugin.__new__(MemoryGuardrailsPlugin)
+def _plugin(store: _Store) -> CompanionReviewerPlugin:
+    plugin = CompanionReviewerPlugin.__new__(CompanionReviewerPlugin)
     plugin.ctx = _Ctx()
     plugin.store = store
     plugin.logger = _Logger()
@@ -584,4 +584,170 @@ async def test_prune_skips_bad_ttl() -> None:
     listing = await plugin.list_records(**PRIVATE)
     assert listing.value["count"] == 1
     assert listing.value["records"][0]["record_id"] == "bad"
+
+
+# ── B. 只读审校层 ─────────────────────────────────────────────────────────
+
+CARD_FULL = {
+    "persona": "温柔但有底线的陪伴者",
+    "core_need": "希望被理解和陪伴",
+    "origin": "想留在在意的人身边",
+    "preference": "偏爱安静陪伴，不喜欢争吵",
+    "boundary": "不替用户做人生决定",
+    "relation": "亲密但平等的陪伴关系",
+    "arc": "从拘谨熟络到稳定陪伴",
+}
+
+DIALOGUE = [
+    {"role": "user", "turn": 1, "content": "今天有点累"},
+    {"role": "character", "turn": 1, "content": "我在呢，先歇会儿"},
+]
+
+
+def _review_plugin() -> CompanionReviewerPlugin:
+    """审校插件不依赖持久化：store 置 None，验证入口不触碰存储。"""
+    plugin = CompanionReviewerPlugin.__new__(CompanionReviewerPlugin)
+    plugin.ctx = _Ctx()
+    plugin.store = None
+    plugin.logger = _Logger()
+    return plugin
+
+
+@pytest.mark.plugin_unit
+async def test_review_returns_rule_skeleton() -> None:
+    """未回填 findings 时返回 R1–R14 骨架，status 留空待判；disclaimer 存在。"""
+    plugin = _review_plugin()
+
+    result = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=DIALOGUE)
+
+    assert result.is_ok()
+    body = result.value
+    rules = [f["rule"] for f in body["findings"]]
+    assert rules == [f"R{i}" for i in range(1, 15)]
+    assert all(f["status"] is None for f in body["findings"])
+    assert body["baseline_gaps"] == []
+    assert "仅供本体参考" in body["disclaimer"]
+
+
+@pytest.mark.plugin_unit
+async def test_review_valid_findings_get_group() -> None:
+    """合法回填结论补 group；未覆盖规则补骨架；issues 为空。"""
+    plugin = _review_plugin()
+    findings = [
+        {"rule": "R9", "status": "pass", "evidence": "我在呢", "note": "站在用户一边"},
+        {"rule": "R3", "status": "drift", "evidence": "无底线顺从", "note": "偏离边界"},
+    ]
+
+    result = await plugin.review_dialogue(
+        character_card=CARD_FULL, recent_dialogue=DIALOGUE, findings=findings,
+    )
+
+    assert result.is_ok()
+    body = result.value
+    assert body["issues"] == []
+    by_rule = {f["rule"]: f for f in body["findings"]}
+    assert by_rule["R9"]["group"] == "resonance"
+    assert by_rule["R3"]["group"] == "guard"
+    assert by_rule["R9"]["status"] == "pass"
+    assert by_rule["R3"]["status"] == "drift"
+    # 未回填的规则仍在骨架里，status 留空。
+    assert by_rule["R1"]["status"] is None
+
+
+@pytest.mark.plugin_unit
+async def test_review_rejects_bad_finding_into_issues() -> None:
+    """非法 rule / status / 缺证据 / 缺提示：记入 issues，不崩、不写存储。"""
+    plugin = _review_plugin()
+    findings = [
+        {"rule": "R99", "status": "pass", "evidence": "x", "note": "y"},
+        {"rule": "R1", "status": "nope", "evidence": "x", "note": "y"},
+        {"rule": "R2", "status": "pass", "evidence": "", "note": "y"},
+        {"rule": "R4", "status": "pass", "evidence": "x", "note": ""},
+    ]
+
+    result = await plugin.review_dialogue(
+        character_card=CARD_FULL, recent_dialogue=DIALOGUE, findings=findings,
+    )
+
+    assert result.is_ok()
+    issues = result.value["issues"]
+    assert len(issues) == 4
+    reasons = {item["reason"] for item in issues}
+    assert any("未知规则" in r for r in reasons)
+    assert any("status" in r for r in reasons)
+    assert any("evidence" in r for r in reasons)
+    assert any("note" in r for r in reasons)
+
+
+@pytest.mark.plugin_unit
+async def test_review_rejects_bad_input() -> None:
+    """结构非法入参返回 Err，不落任何存储。"""
+    plugin = _review_plugin()
+
+    not_card = await plugin.review_dialogue(character_card=["not", "dict"], recent_dialogue=DIALOGUE)
+    not_list = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue="not-list")
+    bad_role = await plugin.review_dialogue(
+        character_card=CARD_FULL,
+        recent_dialogue=[{"role": "system", "turn": 1, "content": "hi"}],
+    )
+    empty_content = await plugin.review_dialogue(
+        character_card=CARD_FULL,
+        recent_dialogue=[{"role": "user", "turn": 1, "content": "   "}],
+    )
+
+    assert not_card.is_err() and not_list.is_err()
+    assert bad_role.is_err() and empty_content.is_err()
+
+
+@pytest.mark.plugin_unit
+async def test_review_baseline_gaps_detected() -> None:
+    """角色卡缺基线项进 gaps；全填则 gaps 为空；缺项不代填。"""
+    plugin = _review_plugin()
+
+    partial = {"persona": "温柔陪伴者", "boundary": "不替人定论"}
+    partial_result = await plugin.review_dialogue(character_card=partial, recent_dialogue=DIALOGUE)
+    assert partial_result.is_ok()
+    gaps = partial_result.value["baseline_gaps"]
+    assert "core_need" in gaps and "origin" in gaps
+    assert "persona" not in gaps and "boundary" not in gaps
+
+    full_result = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=DIALOGUE)
+    assert full_result.value["baseline_gaps"] == []
+
+
+@pytest.mark.plugin_unit
+async def test_review_truncates_long_text() -> None:
+    """evidence / note 超长被裁剪到审校文本上限，不抛错。"""
+    plugin = _review_plugin()
+    findings = [{
+        "rule": "R5", "status": "caution",
+        "evidence": "字" * 1500, "note": "字" * 1500,
+    }]
+
+    result = await plugin.review_dialogue(
+        character_card=CARD_FULL, recent_dialogue=DIALOGUE, findings=findings,
+    )
+
+    assert result.is_ok()
+    item = next(f for f in result.value["findings"] if f["rule"] == "R5")
+    assert len(item["evidence"]) == 1000
+    assert len(item["note"]) == 1000
+
+
+@pytest.mark.plugin_unit
+async def test_review_dialogue_truncated_to_recent_turns() -> None:
+    """对话超上限只保留最近 20 轮；规整轮次随结果返回供对照证据。"""
+    plugin = _review_plugin()
+    dialogue = [
+        {"role": "user" if i % 2 == 0 else "character", "turn": i, "content": f"轮 {i}"}
+        for i in range(25)
+    ]
+
+    result = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=dialogue)
+
+    assert result.is_ok()
+    returned = result.value["dialogue"]
+    assert len(returned) == 20
+    assert returned[0]["content"] == "轮 5"
+    assert returned[-1]["content"] == "轮 24"
 

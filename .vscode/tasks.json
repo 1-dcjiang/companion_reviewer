@@ -2,36 +2,36 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "N.E.K.O: check memory_guardrails",
+      "label": "N.E.K.O: check companion_reviewer",
       "type": "shell",
-      "command": "uv run python -m plugin.neko_plugin_cli.cli check memory_guardrails",
+      "command": "uv run python -m plugin.neko_plugin_cli.cli check companion_reviewer",
       "options": {
         "cwd": "${config:nekoPlugin.repoRoot}"
       },
       "problemMatcher": []
     },
     {
-      "label": "N.E.K.O: sync memory_guardrails",
+      "label": "N.E.K.O: sync companion_reviewer",
       "type": "shell",
-      "command": "uv run --with pip python -m plugin.neko_plugin_cli.cli sync memory_guardrails --clean",
+      "command": "uv run --with pip python -m plugin.neko_plugin_cli.cli sync companion_reviewer --clean",
       "options": {
         "cwd": "${config:nekoPlugin.repoRoot}"
       },
       "problemMatcher": []
     },
     {
-      "label": "N.E.K.O: check -r memory_guardrails",
+      "label": "N.E.K.O: check -r companion_reviewer",
       "type": "shell",
-      "command": "uv run python -m plugin.neko_plugin_cli.cli check -r memory_guardrails",
+      "command": "uv run python -m plugin.neko_plugin_cli.cli check -r companion_reviewer",
       "options": {
         "cwd": "${config:nekoPlugin.repoRoot}"
       },
       "problemMatcher": []
     },
     {
-      "label": "N.E.K.O: build memory_guardrails",
+      "label": "N.E.K.O: build companion_reviewer",
       "type": "shell",
-      "command": "uv run python -m plugin.neko_plugin_cli.cli build memory_guardrails",
+      "command": "uv run python -m plugin.neko_plugin_cli.cli build companion_reviewer",
       "options": {
         "cwd": "${config:nekoPlugin.repoRoot}"
       },
