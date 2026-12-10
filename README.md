@@ -84,7 +84,7 @@ companion_reviewer/
 | 入口 id | 作用 |
 | --- | --- |
 | `review_dialogue` | 对照角色卡与最近对话（由本体传入），按 R1–R14 输出逐条审校意见（状态 / 证据 / 提示）+ 总体印象；不写存储。 |
-| `review_recent` | 尝试经宿主 `bus.conversations` 直读最近对话后复用同一套审校；可选 `character_name` 按记录携带的角色名（`lanlan_name`）过滤，多角色环境不串对话；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。角色卡仍由本体传入（当前 SDK 总线未暴露 persona 读取方法，见第七节）。 |
+| `review_recent` | 尝试经宿主 `bus.conversations` 直读最近对话后复用同一套审校；可选 `character_name` 按记录携带的角色名（`lanlan_name`）过滤，多角色环境不串对话；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。角色卡仍由本体传入；上游新 SDK 的 `MemoryClient.get_persona` 本地副本尚未移植，当前不调用（见第七节）。 |
 
 **触发时机**：本体按需主动召唤定向复盘，或攒若干轮后批量复盘；不挂每轮回复
 链路，不增加单轮延迟。纯客观知识问答、任务执行型对话、无角色关系承载的写作
@@ -250,8 +250,8 @@ review_result:
   reason。注意：上游当前版本 `bus.conversations.*` 走消息面，暂不在权限闸门检查范围
   （无审计条目）；被检查的对话读取仅 `conversations_v2.get_reply` / `get_interaction`，
   消息面读取的拒绝（`CAPABILITY_NOT_GRANTED`）是后续阶段规划，尚未实现。
-- persona 读取：上游最新 SDK 已提供 `MemoryClient.get_persona`（经 `bus.memory` 调用，
-  归属 `memory:read` 权限，私有目标可用、scoped 目标返回 `CAPABILITY_UNAVAILABLE`）；
+- persona 读取：上游最新 SDK 已导出 `MemoryClient`，经 `MemoryClient(self.ctx).get_persona(target=...)`
+  调用，归属 `memory:read` 权限；私有目标可用，scoped 目标返回 `CAPABILITY_UNAVAILABLE`。
   本地开发副本版本落后、尚未移植该客户端。本插件当前不调用 persona 读取，角色卡仍由
   本体传入；待本地副本对齐新 SDK 后，再评估是否改为插件自读角色卡。
 
@@ -268,7 +268,7 @@ review_result:
 | 按角色名过滤 | `conversations.get` 无角色过滤参数 | 插件侧逐条比对记录自带的 `lanlan_name` | 无法在总线层提前裁剪，多取再筛；待原生角色参数到位后替换 |
 | 按时间排序 | `get` 无 `order` / 排序参数 | 插件侧按记录 `timestamp` 正序（旧→新），缺时间戳排末尾，再截最近 N 轮 | 无时间戳记录只能保相对顺序；无法按其他字段排序；待原生排序参数到位后替换 |
 | 列举范围收紧 | `store.keys` 只接单前缀 `LIKE prefix%`，无正则 / 多前缀 | 新格式按类型段分三个前缀各扫一次，再用 `rec:` 兜底旧版无类型段 key，合并去重 | 旧格式不带类型段，无法按类型缩范围；提速有限，旧数据迁走后可去掉兜底 |
-| 角色卡读取 | 上游新 SDK 已有 `MemoryClient.get_persona`（经 `bus.memory`），本地开发副本版本落后、未移植 | 角色卡由本体经入参传入 | 暂无法插件自读角色卡；待本地副本对齐新 SDK 后评估改为自读 |
+| 角色卡读取 | 上游新 SDK 已导出 `MemoryClient`（经 `MemoryClient(self.ctx).get_persona(target=...)` 调用，私有目标可用、scoped 目标返 `CAPABILITY_UNAVAILABLE`），本地开发副本版本落后、未移植该客户端 | 角色卡由本体经入参传入 | 暂无法插件自读角色卡；待本地副本对齐新 SDK 后评估改为自读 |
 | 读对话权限 | 上游新 SDK 权限目录已登记 `plugin_sdk.main_agent.conversations:read`（高敏感）；当前 `bus.conversations.*` 走消息面、暂不在闸门检查范围 | 清单 `[permissions.ask]` 声明该权限并写 reason，用于隐私披露与未来闸门落地对齐；插件不自行判权 | 消息面读取的拒绝（`CAPABILITY_NOT_GRANTED`）尚未实现；被拒操作的异常类型转换见下表 B |
 | 作用域三字段注入 | 入口上下文不提供当前会话主体 | 三字段由调用方传入，插件做必填 + 严格等值校验 | 无法插件自动注入主体；待上下文提供会话主体后改为插件注入 |
 
