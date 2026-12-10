@@ -51,6 +51,8 @@ from plugin.sdk.plugin import (
 # ── A. 护栏侧车记录常量 ──────────────────────────────────────────────────────
 
 RECORD_PREFIX = "rec:"
+# 新格式按类型段拆分的前缀；旧版 ``rec:<rid>`` 无类型段，仍用 ``rec:`` 兜底命中。
+RECORD_PREFIXES: Tuple[str, ...] = ("rec:trace:", "rec:gap:", "rec:snapshot:", RECORD_PREFIX)
 
 # 本插件自己的记录类型；阶段是插件概念，不与本体 tier 取值混用。
 RECORD_KINDS = ("trace", "gap", "snapshot")
@@ -417,19 +419,26 @@ class CompanionReviewerPlugin(NekoPluginBase):
     # ── 持久化：每条记录一个 key，列举时逐条读取，不做整表重写 ──
 
     async def _iter_records(
-        self, prefix: str = RECORD_PREFIX
+        self, prefixes: Tuple[str, ...] = RECORD_PREFIXES
     ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
         """列举侧车记录。
 
         返回 ``(records, failed_keys)``：列举失败抛 SdkError，由入口转成 Err；
         单条坏记录跳过、不回写，其 key 进 ``failed_keys`` 供调用方统计跳过量。
-        ``prefix`` 用于按记录类型缩小扫描范围；旧版 ``rec:<rid>`` 与新版
-        ``rec:<kind>:<rid>`` 都以 ``rec:`` 前缀命中。
+
+        下位替代：存储接口只接单前缀、无多前缀 / 正则；新格式按类型段分三个前缀
+        各扫一次，再用 ``rec:`` 兜底旧版无类型段的 ``rec:<rid>``，合并去重。
         """
-        keys_r = await self.store.keys(prefix)
-        if isinstance(keys_r, Err):
-            raise SdkError(f"列举侧车记录失败: {keys_r.error}")
-        keys = keys_r.value or []
+        seen: set[str] = set()
+        keys: List[str] = []
+        for prefix in prefixes:
+            keys_r = await self.store.keys(prefix)
+            if isinstance(keys_r, Err):
+                raise SdkError(f"列举侧车记录失败: {keys_r.error}")
+            for key in (keys_r.value or []):
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
         out: List[Tuple[str, Dict[str, Any]]] = []
         failed: List[str] = []
         for key in keys:
@@ -1318,7 +1327,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         if isinstance(records, Err):
             return Err(SdkError(f"读取最近对话失败: {records.error}"))
 
-        dialogue: List[Dict[str, Any]] = []
+        collected: List[Tuple[Optional[float], str, str]] = []
         for record in (records or []):
             if target_name is not None:
                 record_name = getattr(record, "lanlan_name", None)
@@ -1329,9 +1338,17 @@ class CompanionReviewerPlugin(NekoPluginBase):
             content = getattr(record, "content", None)
             if role is None or not isinstance(content, str) or not content.strip():
                 continue
-            dialogue.append({"role": role, "turn": None, "content": content})
+            raw_ts = getattr(record, "timestamp", None)
+            ts = raw_ts if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
+            collected.append((ts, role, content))
 
-        dialogue = dialogue[-max_turns:]
+        # 下位替代：总线无排序参数，插件侧按时间戳正序（旧→新，缺时间戳排末尾），
+        # 取最近 max_turns 轮。记录无真实序号，turn 恒为 null。
+        collected.sort(
+            key=lambda item: (item[0] is None, item[0] if item[0] is not None else float("-inf"))
+        )
+        recent = collected[-max_turns:]
+        dialogue = [{"role": role, "turn": None, "content": content} for _, role, content in recent]
         return self._run_review(character_card, dialogue, findings, focus)
 
     # ── 摘要投影 ──

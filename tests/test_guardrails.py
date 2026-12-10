@@ -902,11 +902,18 @@ async def test_list_records_reports_skipped() -> None:
 
 
 class _FakeConversation:
-    def __init__(self, turn_type: str, content: str, lanlan_name: str | None = "小兰") -> None:
+    def __init__(
+        self,
+        turn_type: str,
+        content: str,
+        lanlan_name: str | None = "小兰",
+        timestamp: float | None = None,
+    ) -> None:
         self.turn_type = turn_type
         self.type = turn_type
         self.content = content
         self.lanlan_name = lanlan_name
+        self.timestamp = timestamp
 
 
 class _FakeConversations:
@@ -1023,6 +1030,24 @@ async def test_review_recent_bus_exception_returns_err() -> None:
 
     assert result.is_err()
     assert "读取最近对话失败" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_sorts_by_timestamp() -> None:
+    """总线无排序参数：插件侧按时间戳倒序取最近 N，输出恢复旧→新；缺时间戳排末尾。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([
+        _FakeConversation("assistant_message", "第三轮", timestamp=3),
+        _FakeConversation("user_message", "第一轮", timestamp=1),
+        _FakeConversation("assistant_message", "第二轮", timestamp=2),
+        _FakeConversation("user_message", "无时间戳"),
+    ]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_ok()
+    contents = [turn["content"] for turn in result.value["dialogue"]]
+    assert contents == ["第一轮", "第二轮", "第三轮", "无时间戳"]
 
 
 @pytest.mark.plugin_unit
