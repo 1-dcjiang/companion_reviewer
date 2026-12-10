@@ -134,7 +134,7 @@ async def test_record_trace_and_summary_projection() -> None:
     record = body["records"][0]
     assert record["record_kind"] == "trace"
     assert record["scope"] == "private"
-    # 摘要投影不含 steps / 原话。
+    # 摘要投影不含 steps；缺口记录本身不存原话。
     assert "steps" not in record
     assert "source" not in record
 
@@ -344,8 +344,8 @@ async def test_purge_anchor_scoped() -> None:
 
 
 @pytest.mark.plugin_unit
-async def test_full_return_contains_steps_and_source() -> None:
-    """full=True 时返回完整字段，含 steps / source 原话。"""
+async def test_full_return_contains_steps_without_source() -> None:
+    """full=True 返回完整 steps；缺口只存 note，不持久化对话原话。"""
     store = _Store()
     plugin = _plugin(store)
 
@@ -354,7 +354,7 @@ async def test_full_return_contains_steps_and_source() -> None:
         steps=[{"step": "试了一次", "outcome": "失败"}], summary="轨迹", **PRIVATE,
     )
     await plugin.record_gap(
-        anchor_kind="fact", anchor_id="a1", note="跳步", source="当时原话片段", **PRIVATE,
+        anchor_kind="fact", anchor_id="a1", note="跳步", **PRIVATE,
     )
 
     listing = await plugin.list_records(full=True, **PRIVATE)
@@ -364,7 +364,8 @@ async def test_full_return_contains_steps_and_source() -> None:
     trace = by_kind["trace"]
     assert trace["process_trace"]["steps"] == [{"step": "试了一次", "outcome": "失败"}]
     gap = by_kind["gap"]
-    assert gap["remember_gap"]["source"] == "当时原话片段"
+    assert gap["remember_gap"]["note"] == "跳步"
+    assert "source" not in gap["remember_gap"]
 
 
 @pytest.mark.plugin_unit
@@ -561,7 +562,7 @@ async def test_prune_skips_bad_ttl() -> None:
         "record_kind": "gap",
         "subject_kind": "private", "subject_id": "u1", "scope": "private",
         "process_trace": None, "stage_snapshot": None,
-        "remember_gap": {"gap_flag": True, "note": "坏 TTL", "source": "", "detected_at": "",
+        "remember_gap": {"gap_flag": True, "note": "坏 TTL", "detected_at": "",
                          "ttl_until": "not-a-time"},
         "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
     }
@@ -681,7 +682,7 @@ async def test_review_rejects_bad_finding_into_issues() -> None:
 
 @pytest.mark.plugin_unit
 async def test_review_rejects_bad_input() -> None:
-    """结构非法入参返回 Err，不落任何存储。"""
+    """结构非法入参返回 Err；未知角色 / 空文本轮次跳过，不导致整轮失败。"""
     plugin = _review_plugin()
 
     not_card = await plugin.review_dialogue(character_card=["not", "dict"], recent_dialogue=DIALOGUE)
@@ -696,7 +697,8 @@ async def test_review_rejects_bad_input() -> None:
     )
 
     assert not_card.is_err() and not_list.is_err()
-    assert bad_role.is_err() and empty_content.is_err()
+    assert bad_role.is_ok() and bad_role.value["dialogue"] == []
+    assert empty_content.is_ok() and empty_content.value["dialogue"] == []
 
 
 @pytest.mark.plugin_unit
@@ -750,4 +752,145 @@ async def test_review_dialogue_truncated_to_recent_turns() -> None:
     assert len(returned) == 20
     assert returned[0]["content"] == "轮 5"
     assert returned[-1]["content"] == "轮 24"
+
+
+@pytest.mark.plugin_unit
+async def test_review_role_normalization() -> None:
+    """宿主 / SDK 角色标签归一化为 user / character；未知角色与空文本跳过。"""
+    plugin = _review_plugin()
+    dialogue = [
+        {"role": "user_message", "content": "用户说的"},
+        {"role": "instruction", "content": "指令"},
+        {"role": "assistant", "content": "角色回的"},
+        {"role": "assistant_message", "content": "角色回的二"},
+        {"role": "reply", "content": "角色回的三"},
+        {"role": "proactive_reply", "content": "主动回复"},
+        {"role": "unknown", "content": "未知角色，跳过"},
+        {"role": "character", "content": ""},
+    ]
+
+    result = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=dialogue)
+
+    assert result.is_ok()
+    roles = [turn["role"] for turn in result.value["dialogue"]]
+    assert roles == ["user", "user", "character", "character", "character", "character"]
+
+
+@pytest.mark.plugin_unit
+async def test_review_findings_capped_to_max() -> None:
+    """findings 超出上限的条目记入 issues，不进入有效结论。"""
+    plugin = _review_plugin()
+    findings = [
+        {"rule": f"R{(i % 14) + 1}", "status": "pass", "evidence": "x", "note": "y"}
+        for i in range(16)
+    ]
+
+    result = await plugin.review_dialogue(
+        character_card=CARD_FULL, recent_dialogue=DIALOGUE, findings=findings,
+    )
+
+    assert result.is_ok()
+    valid_rules = {item["rule"] for item in result.value["findings"] if item["status"] is not None}
+    assert len(valid_rules) <= 14
+    assert len(result.value["issues"]) == 2
+
+
+@pytest.mark.plugin_unit
+async def test_review_nested_card_alias_detected() -> None:
+    """嵌套一层 dict 内的基线别名同样命中，不误报缺项。"""
+    plugin = _review_plugin()
+    nested = {"profile": {"persona": "温柔陪伴者", "boundary": "不替人定论"}}
+
+    result = await plugin.review_dialogue(character_card=nested, recent_dialogue=DIALOGUE)
+
+    assert result.is_ok()
+    gaps = result.value["baseline_gaps"]
+    assert "persona" not in gaps and "boundary" not in gaps
+    assert "core_need" in gaps
+
+
+@pytest.mark.plugin_unit
+async def test_prune_skips_retained_milestone() -> None:
+    """里程碑 retained=True 即使带过期 TTL 也不被 prune 删除。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    milestone = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="m", milestone=True, summary="里程碑",
+        ttl_until="2000-01-01T00:00:00", **PRIVATE,
+    )
+    fresh = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="f", summary="短期",
+        ttl_until="2000-01-01T00:00:00", **PRIVATE,
+    )
+    assert milestone.is_ok() and fresh.is_ok()
+
+    pruned = await plugin.prune_expired()
+    assert pruned.is_ok()
+    listing = await plugin.list_records(**PRIVATE)
+    retained_ids = {r["anchor_id"] for r in listing.value["records"]}
+    assert "m" in retained_ids
+    assert "f" not in retained_ids
+
+
+@pytest.mark.plugin_unit
+async def test_list_records_reports_skipped() -> None:
+    """单条坏记录跳过数透传到 skipped，count 不把坏记录计入。"""
+    store = _FailingGetStore()
+    plugin = _plugin(store)
+    await plugin.record_trace(anchor_kind="fact", anchor_id="a", summary="x", **PRIVATE)
+
+    listing = await plugin.list_records(**PRIVATE)
+    assert listing.is_ok()
+    assert listing.value["count"] == 0
+    assert listing.value["skipped"] >= 1
+
+
+class _FakeConversation:
+    def __init__(self, turn_type: str, content: str) -> None:
+        self.turn_type = turn_type
+        self.type = turn_type
+        self.content = content
+
+
+class _FakeConversations:
+    def __init__(self, records: list[_FakeConversation]) -> None:
+        self._records = records
+
+    async def get(self, max_count: int = 20) -> list[_FakeConversation]:
+        return self._records[:max_count]
+
+
+class _FakeBus:
+    def __init__(self, conversations: _FakeConversations) -> None:
+        self.conversations = conversations
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_without_bus_returns_err() -> None:
+    """宿主未提供会话读取能力时返回明确 Err，退回传入路径。"""
+    plugin = _review_plugin()
+    # _Ctx 未挂 bus，property 回退到缺失，走“能力不可用”分支。
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_err()
+    assert "会话读取能力" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_reads_bus_and_normalizes() -> None:
+    """假 bus 取回的对话归一化后进入审校；角色卡仍由本体传入。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([
+        _FakeConversation("user_message", "最近有点累"),
+        _FakeConversation("assistant_message", "我在呢"),
+        _FakeConversation("unknown", "忽略我"),
+    ]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL, max_turns=10)
+
+    assert result.is_ok()
+    dialogue = result.value["dialogue"]
+    assert [turn["role"] for turn in dialogue] == ["user", "character"]
+    assert dialogue[0]["content"] == "最近有点累"
 

@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -81,6 +82,17 @@ REVIEW_STATUS = ("pass", "caution", "drift")
 REVIEW_MAX_TURNS = 20
 REVIEW_MAX_FINDINGS = 14
 REVIEW_MAX_TEXT = 1000
+# 角色卡顶层键数量上限；步骤嵌套深度 / 单步骤键数量上限。
+MAX_CARD_KEYS = 40
+MAX_STEP_DEPTH = 4
+MAX_STEP_KEYS = 12
+
+# 本体会话记录的角色标签归一化。宿主侧 turn_type 取值见本体
+# ``agent_event_bus`` / ``turn``：用户侧 user_message / instruction，
+# 角色侧 assistant_message / reply / proactive_reply；SDK 历史入参也用
+# user / character / assistant。其余（unknown 等）不作为对话轮次参与审校。
+_ROLE_USER = frozenset({"user", "user_message", "instruction"})
+_ROLE_CHARACTER = frozenset({"character", "assistant", "assistant_message", "reply", "proactive_reply"})
 
 # 角色卡基线字段；键名做中英文别名宽松匹配，缺项只标注、不代填。
 BASELINE_ALIASES: Dict[str, Tuple[str, ...]] = {
@@ -281,7 +293,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         if isinstance(value, bool):
             return value
         if isinstance(value, str):
-            return value.strip().lower() in {"true", "1", "yes", "y"}
+            return value.strip().lower() in {"true", "1", "yes", "y", "on", "enabled", "是", "对"}
         return bool(value)
 
     @staticmethod
@@ -328,28 +340,35 @@ class CompanionReviewerPlugin(NekoPluginBase):
             out[field] = value.strip()
         return out, None
 
-    @staticmethod
-    def _clip_step_value(value: Any) -> Any:
-        """递归裁剪步骤内字符串：顶层 / 嵌套 list / dict 中的字符串都受限长。"""
+    @classmethod
+    def _clip_step_value(cls, value: Any, depth: int = 0) -> Any:
+        """递归裁剪步骤内字符串，并限制嵌套深度。
+
+        顶层 / 嵌套 list / dict 中的字符串都受限长；超过 ``MAX_STEP_DEPTH``
+        的嵌套节点降级为标注字符串，避免极端嵌套触发 ``RecursionError``。
+        """
         if isinstance(value, str):
             return value[:MAX_STEP_FIELD_LEN]
+        if depth >= MAX_STEP_DEPTH:
+            return f"<嵌套过深，已截断: {type(value).__name__}>"
         if isinstance(value, list):
-            return [CompanionReviewerPlugin._clip_step_value(v) for v in value]
+            return [cls._clip_step_value(v, depth + 1) for v in value]
         if isinstance(value, dict):
+            keys = list(value.items())[:MAX_STEP_KEYS]
             return {
-                str(k)[:MAX_STEP_KEY_LEN]: CompanionReviewerPlugin._clip_step_value(v)
-                for k, v in value.items()
+                str(k)[:MAX_STEP_KEY_LEN]: cls._clip_step_value(v, depth + 1)
+                for k, v in keys
             }
         return value
 
-    @staticmethod
-    def _sanitize_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """裁剪步骤对象内字符串字段长度，避免单条 steps 过大。"""
+    @classmethod
+    def _sanitize_steps(cls, steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """裁剪步骤对象内字符串字段长度、键数量与嵌套深度，避免单条 steps 过大。"""
         cleaned: List[Dict[str, Any]] = []
         for item in steps:
             cleaned.append({
-                str(key)[:MAX_STEP_KEY_LEN]: CompanionReviewerPlugin._clip_step_value(value)
-                for key, value in item.items()
+                str(key)[:MAX_STEP_KEY_LEN]: cls._clip_step_value(value)
+                for key, value in list(item.items())[:MAX_STEP_KEYS]
             })
         return cleaned
 
@@ -392,13 +411,17 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
     # ── 持久化：每条记录一个 key，列举时逐条读取，不做整表重写 ──
 
-    async def _iter_records(self) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
-        """列举全部侧车记录。
+    async def _iter_records(
+        self, prefix: str = RECORD_PREFIX
+    ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
+        """列举侧车记录。
 
         返回 ``(records, failed_keys)``：列举失败抛 SdkError，由入口转成 Err；
         单条坏记录跳过、不回写，其 key 进 ``failed_keys`` 供调用方统计跳过量。
+        ``prefix`` 用于按记录类型缩小扫描范围；旧版 ``rec:<rid>`` 与新版
+        ``rec:<kind>:<rid>`` 都以 ``rec:`` 前缀命中。
         """
-        keys_r = await self.store.keys(RECORD_PREFIX)
+        keys_r = await self.store.keys(prefix)
         if isinstance(keys_r, Err):
             raise SdkError(f"列举侧车记录失败: {keys_r.error}")
         keys = keys_r.value or []
@@ -420,7 +443,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
         if bad:
             raise SdkError(bad)
         rid = record["record_id"]
-        r = await self.store.set(f"{RECORD_PREFIX}{rid}", record)
+        kind = record.get("record_kind", "record")
+        key = f"{RECORD_PREFIX}{kind}:{rid}"
+        r = await self.store.set(key, record)
         if isinstance(r, Err):
             raise SdkError(f"写入侧车记录失败: {r.error}")
 
@@ -559,8 +584,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 "subject_kind": {"type": "string", "description": "作用域主体类型，必填。"},
                 "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
                 "scope": {"type": "string", "description": "作用域标签，必填。"},
-                "note": {"type": "string", "description": "缺口位置：哪一步含糊、跳步或未表态。"},
-                "source": {"type": "string", "description": "触发判断的原话或上下文片段。"},
+                "note": {"type": "string", "description": "缺口位置摘要：哪一步含糊、跳步或未表态；禁止粘贴对话原话。"},
                 "ttl_until": {"type": "string", "description": "可选 TTL（ISO 8601）；可空，不传或为空表示长期保留。"},
             },
             "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope", "note"],
@@ -572,7 +596,6 @@ class CompanionReviewerPlugin(NekoPluginBase):
         anchor_kind: Any,
         anchor_id: Any,
         note: Any,
-        source: Any = "",
         subject_kind: Optional[str] = None,
         subject_id: Optional[str] = None,
         scope: Optional[str] = None,
@@ -588,9 +611,6 @@ class CompanionReviewerPlugin(NekoPluginBase):
         note, err = self._check_str(note, "note", required=True)
         if err:
             return Err(SdkError(err))
-        source, err = self._check_str(source, "source")
-        if err:
-            return Err(SdkError(err))
         ttl_dt, err = _parse_ttl(ttl_until)
         if err:
             return Err(SdkError(err))
@@ -598,7 +618,6 @@ class CompanionReviewerPlugin(NekoPluginBase):
         gap = {
             "gap_flag": True,
             "note": note,
-            "source": source,
             "detected_at": _now_iso(),
             "ttl_until": ttl_dt.isoformat() if ttl_dt else None,
         }
@@ -706,6 +725,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 # 先写新快照，成功后再删同锚点 + 同作用域 + 同阶段的旧快照；
                 # 避免先删后写在中间失败时连旧快照一起丢。
                 await self._set_record(record)
+                # 全前缀扫描（兼容新旧 key 结构），内存按类型 / 作用域 / 阶段去重。
                 existing, _ = await self._iter_records()
                 for old_key, old in existing:
                     if (
@@ -735,7 +755,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         name="查询护栏记录",
         description=(
             "按本体条目 id、记录类型、阶段或作用域筛选侧车记录。默认只返回摘要字段，"
-            "不含 steps / 原话；带分页上限，避免一次塞爆上下文。"
+            "不含 steps；带分页上限，避免一次塞爆上下文。"
         ),
         input_schema={
             "type": "object",
@@ -749,11 +769,11 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 "scope": {"type": "string", "description": "必填：按作用域标签等值过滤。"},
                 "limit": {"type": "integer", "default": DEFAULT_LIMIT, "description": "返回条数上限。"},
                 "offset": {"type": "integer", "default": 0, "description": "分页偏移。"},
-                "full": {"type": "boolean", "default": False, "description": "是否返回完整字段（含 steps / 原话）。"},
+                "full": {"type": "boolean", "default": False, "description": "是否返回完整字段（含 steps）。"},
             },
             "required": ["subject_kind", "subject_id", "scope"],
         },
-        llm_result_fields=["count", "records"],
+        llm_result_fields=["count", "records", "skipped"],
     )
     async def list_records(
         self,
@@ -788,7 +808,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
         try:
             async with self._rw_lock:
-                existing, _ = await self._iter_records()
+                existing, failed = await self._iter_records()
         except SdkError as exc:
             return Err(SdkError(str(exc)))
 
@@ -816,7 +836,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         filtered.sort(key=lambda r: r.get("created_at") or "", reverse=True)
         page = filtered[offset:offset + limit]
         records = [self._summary(r) for r in page] if not full else page
-        return Ok({"count": len(filtered), "records": records})
+        return Ok({"count": len(filtered), "records": records, "skipped": len(failed)})
 
     # ── 入口：删除 / 清理 ──
 
@@ -849,27 +869,32 @@ class CompanionReviewerPlugin(NekoPluginBase):
         scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
-        key = f"{RECORD_PREFIX}{record_id.strip()}"
+        rid = record_id.strip()
         try:
             async with self._rw_lock:
-                # 直接按 key 读，不再为找一条记录遍历全库。
-                r = await self.store.get(key)
-                if isinstance(r, Err):
-                    return Err(SdkError(f"未找到记录: {record_id}"))
-                record = r.value
+                # 按 record_id 在侧车记录里定位（兼容新旧 key 结构）；列举失败
+                # 属于存储故障，单条缺失才报“未找到”，二者不再混为一谈。
+                existing, _ = await self._iter_records()
+                record: Optional[Dict[str, Any]] = None
+                record_key: Optional[str] = None
+                for key, item in existing:
+                    if item.get("record_id") == rid:
+                        record, record_key = item, key
+                        break
+                if record is None:
+                    return Err(SdkError("未找到记录"))
                 if not (
-                    isinstance(record, dict)
-                    and record.get("subject_kind") == scope_fields["subject_kind"]
+                    record.get("subject_kind") == scope_fields["subject_kind"]
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
                 ):
                     return Err(SdkError("记录作用域不匹配，拒绝跨作用域删除"))
-                deleted = await self.store.delete(key)
+                deleted = await self.store.delete(record_key)
                 if isinstance(deleted, Err):
                     return Err(SdkError(f"删除失败: {deleted.error}"))
         except SdkError as exc:
             return Err(SdkError(str(exc)))
-        return Ok({"deleted": record_id.strip()})
+        return Ok({"deleted": rid})
 
     @plugin_entry(
         id="purge_anchor",
@@ -940,8 +965,17 @@ class CompanionReviewerPlugin(NekoPluginBase):
             existing, _ = await self._iter_records()
             now = datetime.now(timezone.utc)
             removed = 0
+            skipped = 0
             for key, record in existing:
                 try:
+                    block = (
+                        record.get("process_trace")
+                        or record.get("remember_gap")
+                        or record.get("stage_snapshot")
+                    )
+                    # retained=True（里程碑 / 长期保留）不参与 TTL 清理。
+                    if isinstance(block, dict) and block.get("retained"):
+                        continue
                     ttl = self._record_ttl(record)
                     if ttl is None:
                         continue
@@ -949,6 +983,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                     if parse_err or expires_at is None:
                         # 坏 TTL 长期保留在库里，每轮只打 debug，避免每小时刷 warning。
                         self.logger.debug("跳过坏 TTL 侧车记录 key={}: {}", key, parse_err)
+                        skipped += 1
                         continue
                     if expires_at < now:
                         # 单条删除失败只记日志并继续，不中断整轮清理。
@@ -957,54 +992,78 @@ class CompanionReviewerPlugin(NekoPluginBase):
                             removed += 1
                         except SdkError as del_exc:
                             self.logger.warning("删除过期记录失败 key={}: {}", key, del_exc)
+                            skipped += 1
                 except Exception as exc:  # noqa: BLE001 - 单条坏记录隔离
                     self.logger.warning("跳过坏侧车记录 key={}: {}", key, exc)
+                    skipped += 1
                     continue
         except SdkError as exc:
             return Err(SdkError(str(exc)))
         if removed > 0:
             self.logger.info("Prune expired sidecar records: removed={}", removed)
-        return Ok({"removed": removed})
+        return Ok({"removed": removed, "skipped": skipped})
 
     # ── B. 只读审校层 ──
 
     @staticmethod
-    def _card_field_present(card: Dict[str, Any], field: str) -> bool:
-        """宽松匹配角色卡基线项；键名做中英文别名，任一非空值即视为存在。"""
+    def _role_label(role: Any) -> Optional[str]:
+        """把宿主 / SDK 角色标签归一化为 user / character；其余返回 None。"""
+        if role in _ROLE_USER:
+            return "user"
+        if role in _ROLE_CHARACTER:
+            return "character"
+        return None
+
+    @classmethod
+    def _card_field_present(cls, card: Dict[str, Any], field: str) -> bool:
+        """宽松匹配角色卡基线项；键名做中英文别名，任一非空值即视为存在。
+
+        顶层键与嵌套一层 dict 内的别名都参与匹配（如 ``profile.persona``）。
+        """
         aliases = BASELINE_ALIASES[field]
+
+        def _hit(value: Any) -> bool:
+            return (isinstance(value, str) and bool(value.strip())) or (
+                isinstance(value, (list, dict)) and bool(value)
+            )
+
         for key, value in card.items():
-            if key in aliases:
-                if isinstance(value, str) and value.strip():
-                    return True
-                if isinstance(value, (list, dict)) and value:
-                    return True
+            if key in aliases and _hit(value):
+                return True
+            if isinstance(value, dict):
+                for nested_key, nested_value in value.items():
+                    if nested_key in aliases and _hit(nested_value):
+                        return True
         return False
 
     def _review_baseline_gaps(self, card: Dict[str, Any]) -> List[str]:
         return [field for field in BASELINE_ALIASES if not self._card_field_present(card, field)]
 
-    @staticmethod
-    def _review_turns(dialogue: Any) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-        """校验最近对话轮次；结构非法返回错误说明，合法则规整并裁剪到上限。"""
+    @classmethod
+    def _review_turns(cls, dialogue: Any) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        """规整最近对话轮次；结构非法返回错误说明。
+
+        先裁剪到轮次上限再逐项校验；宿主角色标签归一化为 user / character，
+        未知角色与空文本轮次跳过，不导致整轮审校失败。
+        """
         if not isinstance(dialogue, list):
             return None, "recent_dialogue 必须是数组"
+        recent = dialogue[-REVIEW_MAX_TURNS:]
         turns: List[Dict[str, Any]] = []
-        for i, turn in enumerate(dialogue):
+        for i, turn in enumerate(recent):
             if not isinstance(turn, dict):
-                return None, f"第 {i} 轮必须是对象"
-            role = turn.get("role")
-            if role not in ("user", "character"):
-                return None, f"第 {i} 轮 role 必须是 user / character"
+                return None, f"第 {len(dialogue) - len(recent) + i} 轮必须是对象"
+            role = cls._role_label(turn.get("role"))
+            if role is None:
+                continue
             content = turn.get("content")
             if not isinstance(content, str) or not content.strip():
-                return None, f"第 {i} 轮 content 必须是非空字符串"
+                continue
             turns.append({
                 "role": role,
                 "turn": turn.get("turn"),
                 "content": content.strip()[:REVIEW_MAX_TEXT],
             })
-        if len(turns) > REVIEW_MAX_TURNS:
-            turns = turns[-REVIEW_MAX_TURNS:]
         return turns, None
 
     def _review_findings(
@@ -1030,6 +1089,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
             return [], [{"index": -1, "reason": "findings 必须是数组"}]
 
         for idx, finding in enumerate(findings):
+            if idx >= REVIEW_MAX_FINDINGS:
+                issues.append({"index": idx, "reason": f"findings 条数超出上限（≤{REVIEW_MAX_FINDINGS}）"})
+                continue
             if not isinstance(finding, dict):
                 issues.append({"index": idx, "reason": "finding 必须是对象"})
                 continue
@@ -1080,6 +1142,37 @@ class CompanionReviewerPlugin(NekoPluginBase):
             parts.append(f"角色卡缺基线项：{', '.join(gaps)}（未代填，影响对应规则判断）。")
         return " ".join(parts)
 
+    def _run_review(
+        self,
+        character_card: Any,
+        dialogue: Any,
+        findings: Any,
+        focus: Any,
+    ) -> "Ok[Dict[str, Any]] | Err[SdkError]":
+        """角色卡 + 对话 → 结构化审校意见；两个审校入口共用同一套规则骨架。"""
+        if not isinstance(character_card, dict):
+            return Err(SdkError("character_card 必须是对象"))
+        if len(character_card) > MAX_CARD_KEYS:
+            return Err(SdkError(f"character_card 顶层键超出上限（≤{MAX_CARD_KEYS}）"))
+
+        baseline_gaps = self._review_baseline_gaps(character_card)
+
+        turns, err = self._review_turns(dialogue)
+        if err:
+            return Err(SdkError(err))
+
+        findings_out, issues = self._review_findings(findings)
+
+        summary = self._review_summary(baseline_gaps, findings_out, focus)
+        return Ok({
+            "summary": summary,
+            "baseline_gaps": baseline_gaps,
+            "dialogue": turns,
+            "findings": findings_out,
+            "issues": issues,
+            "disclaimer": REVIEW_DISCLAIMER,
+        })
+
     @plugin_entry(
         id="review_dialogue",
         name="角色表现审校",
@@ -1108,26 +1201,67 @@ class CompanionReviewerPlugin(NekoPluginBase):
         focus: Any = None,
         **_,
     ):
-        if not isinstance(character_card, dict):
-            return Err(SdkError("character_card 必须是对象"))
+        return self._run_review(character_card, recent_dialogue, findings, focus)
 
-        baseline_gaps = self._review_baseline_gaps(character_card)
+    @plugin_entry(
+        id="review_recent",
+        name="审校最近对话",
+        description=(
+            "只读审校：直接读取宿主最近对话，对照角色卡按 R1–R14 检查守界与共鸣。"
+            "读到的对话只在本轮内存使用，不回写角色卡、不回填记忆、不存对话副本、"
+            "不改写回复；审校结论不进存储。宿主未提供会话读取能力时返回 Err，可退回 "
+            "review_dialogue 由本体传入对话。"
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "character_card": {"type": "object", "description": "本体角色卡：性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹。"},
+                "max_turns": {"type": "integer", "default": REVIEW_MAX_TURNS, "description": "最多取回的对话轮次（1–20）。"},
+                "findings": {"type": "array", "items": {"type": "object"}, "description": "可选：本体已判断的逐条结论 { rule, status, evidence, note }；不传则返回规则骨架。"},
+                "focus": {"type": "string", "description": "可选：本次复盘聚焦点。"},
+            },
+            "required": ["character_card"],
+        },
+        llm_result_fields=["summary", "baseline_gaps", "dialogue", "findings", "issues", "disclaimer"],
+    )
+    async def review_recent(
+        self,
+        character_card: Any,
+        max_turns: Any = REVIEW_MAX_TURNS,
+        findings: Any = None,
+        focus: Any = None,
+        **_,
+    ):
+        ctx = getattr(self, "ctx", None)
+        bus = getattr(ctx, "bus", None) if ctx is not None else None
+        conversations = getattr(bus, "conversations", None) if bus is not None else None
+        if conversations is None:
+            return Err(SdkError("当前宿主未提供会话读取能力，请改用 review_dialogue 传入对话"))
+        try:
+            max_turns = int(max_turns)
+        except (TypeError, ValueError):
+            return Err(SdkError("max_turns 必须是整数"))
+        max_turns = max(1, min(max_turns, REVIEW_MAX_TURNS))
 
-        turns, err = self._review_turns(recent_dialogue)
-        if err:
-            return Err(SdkError(err))
+        try:
+            records = conversations.get(max_count=max_turns)
+            if inspect.isawaitable(records):
+                records = await records
+        except Exception as exc:  # noqa: BLE001 - 读取失败转明确 Err
+            return Err(SdkError(f"读取最近对话失败: {exc}"))
+        if isinstance(records, Err):
+            return Err(SdkError(f"读取最近对话失败: {records.error}"))
 
-        findings_out, issues = self._review_findings(findings)
+        dialogue: List[Dict[str, Any]] = []
+        for record in (records or []):
+            raw_role = getattr(record, "turn_type", None) or getattr(record, "type", None)
+            role = self._role_label(raw_role)
+            content = getattr(record, "content", None)
+            if role is None or not isinstance(content, str) or not content.strip():
+                continue
+            dialogue.append({"role": role, "turn": None, "content": content})
 
-        summary = self._review_summary(baseline_gaps, findings_out, focus)
-        return Ok({
-            "summary": summary,
-            "baseline_gaps": baseline_gaps,
-            "dialogue": turns,
-            "findings": findings_out,
-            "issues": issues,
-            "disclaimer": REVIEW_DISCLAIMER,
-        })
+        return self._run_review(character_card, dialogue, findings, focus)
 
     # ── 摘要投影 ──
 
