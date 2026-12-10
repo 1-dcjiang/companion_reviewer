@@ -928,6 +928,50 @@ async def test_review_recent_rejects_non_string_character_name() -> None:
     assert "character_name" in str(result.error)
 
 
+class _OkConversations:
+    """总线结果以 Ok 包装返回时，插件应先解包再迭代。"""
+
+    def __init__(self, records: list[_FakeConversation]) -> None:
+        self._records = records
+
+    async def get(self, max_count: int = 20) -> Any:
+        return Ok(self._records[:max_count])
+
+
+class _RaisingConversations:
+    """总线读取抛异常时，转结构化 Err，不向宿主抛原生异常。"""
+
+    async def get(self, max_count: int = 20) -> Any:
+        raise RuntimeError("bus down")
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_unwraps_ok_result() -> None:
+    """Ok 包装的总线结果被解包，对话正常进入审校。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_OkConversations([
+        _FakeConversation("user_message", "有点累"),
+        _FakeConversation("assistant_message", "我在呢"),
+    ]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_ok()
+    assert [turn["role"] for turn in result.value["dialogue"]] == ["user", "character"]
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_bus_exception_returns_err() -> None:
+    """总线读取抛异常时返回明确 Err。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_RaisingConversations())
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_err()
+    assert "读取最近对话失败" in str(result.error)
+
+
 @pytest.mark.plugin_unit
 async def test_delete_reports_read_failure_hint() -> None:
     """列举阶段读取失败的坏记录随未找到提示透出，不再静默吞掉。"""

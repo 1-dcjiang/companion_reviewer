@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 
 # 依赖同步产物（由 neko-plugin sync 生成，不入库）
 vendor/
