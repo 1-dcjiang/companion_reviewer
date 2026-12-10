@@ -463,9 +463,12 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
     @lifecycle(id="startup")
     async def on_startup(self, **_):
-        # 与 memo_reminder 一致：init 阶段 store 被关闭时兜底打开，避免启动显示
-        # 0 条、写入却报错。审校模块不依赖该存储。
-        if not self.store.enabled:
+        # 尊重宿主显式配置：配置显式关闭 store 时不强制打开；缺省 / 配置读取不到
+        # 时兜底启用，避免启动显示 0 条、写入却报错。审校模块不依赖该存储。
+        explicit = await self._explicit_store_enabled()
+        if explicit is False:
+            self.logger.warning("CompanionReviewer store disabled by explicit config")
+        elif not self.store.enabled:
             self.store.enabled = True
             self.logger.info("CompanionReviewer store force-enabled at startup")
         try:
@@ -474,6 +477,33 @@ class CompanionReviewerPlugin(NekoPluginBase):
             return Err(SdkError(f"启动读取侧车失败: {exc}"))
         self.logger.info("CompanionReviewer started, {} sidecar records", len(records))
         return Ok({"status": "running", "records": len(records)})
+
+    @staticmethod
+    def _explicit_store_enabled_from_config(cfg: Any) -> Optional[bool]:
+        """从有效配置取 ``plugin.store.enabled``；未显式配置返回 ``None``。"""
+        if not isinstance(cfg, dict):
+            return None
+        plugin_cfg = cfg.get("plugin")
+        store_cfg = plugin_cfg.get("store") if isinstance(plugin_cfg, dict) else None
+        if isinstance(store_cfg, dict) and "enabled" in store_cfg:
+            return bool(store_cfg["enabled"])
+        return None
+
+    async def _explicit_store_enabled(self) -> Optional[bool]:
+        """读取有效配置中的显式 store 开关；读取异常按未显式配置处理。"""
+        config = getattr(self, "config", None)
+        if config is None:
+            return None
+        try:
+            dump = getattr(config, "dump", None)
+            if dump is None:
+                return None
+            cfg = dump()
+            if inspect.isawaitable(cfg):
+                cfg = await cfg
+            return self._explicit_store_enabled_from_config(cfg)
+        except Exception:  # noqa: BLE001 - 配置读取失败回退未显式配置
+            return None
 
     @lifecycle(id="shutdown")
     def on_shutdown(self, **_):

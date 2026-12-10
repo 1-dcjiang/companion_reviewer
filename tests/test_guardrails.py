@@ -52,8 +52,9 @@ class _Store:
 
     enabled = True
 
-    def __init__(self, data: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, data: Optional[Dict[str, Any]] = None, enabled: bool = True) -> None:
         self.data: Dict[str, Any] = dict(data or {})
+        self.enabled = enabled
 
     async def keys(self, prefix: str = "") -> Any:
         await asyncio.sleep(0)
@@ -63,7 +64,8 @@ class _Store:
         await asyncio.sleep(0)
         if key in self.data:
             return Ok(self.data[key])
-        return Err(SdkError("not found"))
+        # 与真实 PluginStore 对齐：缺失 key 返回 Ok(None)，不返回 Err。
+        return Ok(None)
 
     async def set(self, key: str, value: Any) -> Any:
         await asyncio.sleep(0)
@@ -102,11 +104,22 @@ class _FailingDeleteStore(_Store):
         return Err(SdkError("simulated delete failure"))
 
 
-def _plugin(store: _Store) -> CompanionReviewerPlugin:
+class _FakeConfig:
+    """最小有效配置替身：dump 返回给定配置 dict（async 对齐 SDK PluginConfig）。"""
+
+    def __init__(self, cfg: Optional[Dict[str, Any]] = None) -> None:
+        self._cfg = cfg or {}
+
+    async def dump(self, *, timeout: float = 5.0) -> Dict[str, Any]:
+        return self._cfg
+
+
+def _plugin(store: _Store, config: Optional[_FakeConfig] = None) -> CompanionReviewerPlugin:
     plugin = CompanionReviewerPlugin.__new__(CompanionReviewerPlugin)
     plugin.ctx = _Ctx()
     plugin.store = store
     plugin.logger = _Logger()
+    plugin.config = config
     # 锁由属性懒创建，这里无需手动赋值。
     return plugin
 
@@ -378,6 +391,46 @@ async def test_anchor_validation_rejects_empty() -> None:
     bad_id = await plugin.record_trace(anchor_kind="fact", anchor_id="", summary="x", **PRIVATE)
     assert bad_kind.is_err()
     assert bad_id.is_err()
+
+    listing = await plugin.list_records(**PRIVATE)
+    assert listing.value["count"] == 0
+
+
+@pytest.mark.plugin_unit
+async def test_trace_summary_must_be_string() -> None:
+    """summary 非字符串（数字 / 列表）返回 Err，不写入。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    bad_number = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1", summary=123, **PRIVATE,
+    )
+    bad_list = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1", summary=["不是", "字符串"], **PRIVATE,
+    )
+    assert bad_number.is_err()
+    assert bad_list.is_err()
+
+    listing = await plugin.list_records(**PRIVATE)
+    assert listing.value["count"] == 0
+
+
+@pytest.mark.plugin_unit
+async def test_snapshot_anchors_elements_validated() -> None:
+    """anchors 元素必须是非空字符串；非字符串或超长返回 Err，不写入。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    bad_type = await plugin.record_snapshot(
+        anchor_kind="fact", anchor_id="a1", stage="novice", summary="快照",
+        anchors=[{"ref": "x"}], **PRIVATE,
+    )
+    bad_len = await plugin.record_snapshot(
+        anchor_kind="fact", anchor_id="a1", stage="novice", summary="快照",
+        anchors=["锚" * 121], **PRIVATE,
+    )
+    assert bad_type.is_err()
+    assert bad_len.is_err()
 
     listing = await plugin.list_records(**PRIVATE)
     assert listing.value["count"] == 0
@@ -1028,4 +1081,66 @@ async def test_record_gap_note_length_rejected() -> None:
 
     assert result.is_err()
     assert "超长" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_startup_reports_record_count() -> None:
+    """启动成功返回 running 与现有侧车记录计数。"""
+    store = _Store()
+    plugin = _plugin(store)
+    await plugin.record_trace(anchor_kind="fact", anchor_id="a1", summary="x", **PRIVATE)
+
+    result = await plugin.on_startup()
+
+    assert result.is_ok()
+    assert result.value["status"] == "running"
+    assert result.value["records"] == 1
+
+
+@pytest.mark.plugin_unit
+async def test_startup_read_failure_returns_err() -> None:
+    """启动列举失败时返回结构化 Err，不抛原生异常。"""
+    store = _FailingKeysStore()
+    plugin = _plugin(store)
+
+    result = await plugin.on_startup()
+
+    assert result.is_err()
+    assert "启动读取侧车失败" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_startup_respects_explicit_disable() -> None:
+    """配置显式关闭 store 时，启动不强制开启，尊重宿主决定。"""
+    store = _Store(enabled=False)
+    cfg = _FakeConfig({"plugin": {"store": {"enabled": False}}})
+    plugin = _plugin(store, config=cfg)
+
+    result = await plugin.on_startup()
+
+    assert result.is_ok()
+    assert store.enabled is False
+
+
+@pytest.mark.plugin_unit
+async def test_startup_fallback_when_config_unspecified() -> None:
+    """配置未显式开关时，store 关闭则兜底开启。"""
+    store = _Store(enabled=False)
+    plugin = _plugin(store, config=_FakeConfig({}))
+
+    result = await plugin.on_startup()
+
+    assert result.is_ok()
+    assert store.enabled is True
+
+
+@pytest.mark.plugin_unit
+def test_shutdown_returns_ok() -> None:
+    """关闭生命周期返回 Ok 状态，不触碰存储。"""
+    plugin = _review_plugin()
+
+    result = plugin.on_shutdown()
+
+    assert result.is_ok()
+    assert result.value["status"] == "shutdown"
 
