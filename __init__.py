@@ -88,11 +88,16 @@ MAX_STEP_DEPTH = 4
 MAX_STEP_KEYS = 12
 
 # 本体会话记录的角色标签归一化。宿主侧 turn_type 取值见本体
-# ``agent_event_bus`` / ``turn``：用户侧 user_message / instruction，
-# 角色侧 assistant_message / reply / proactive_reply；SDK 历史入参也用
-# user / character / assistant。其余（unknown 等）不作为对话轮次参与审校。
-_ROLE_USER = frozenset({"user", "user_message", "instruction"})
+# ``agent_event_bus`` / ``turn``：用户侧 user_message，角色侧
+# assistant_message / reply / proactive_reply；SDK 历史入参也用
+# user / character / assistant。``instruction`` 是宿主给角色的主动发言
+# 指令，既非用户发言也非角色回复，归为未知轮次跳过；其余（unknown 等）
+# 同样不作为对话轮次参与审校。
+_ROLE_USER = frozenset({"user", "user_message"})
 _ROLE_CHARACTER = frozenset({"character", "assistant", "assistant_message", "reply", "proactive_reply"})
+
+# 缺口 note 只记位置与哪一步含糊，收紧到短摘要，避免夹带对话原话。
+MAX_GAP_NOTE_LEN = 200
 
 # 角色卡基线字段；键名做中英文别名宽松匹配，缺项只标注、不代填。
 BASELINE_ALIASES: Dict[str, Tuple[str, ...]] = {
@@ -492,7 +497,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 "subject_kind": {"type": "string", "description": "作用域主体类型（私聊 / 群聊 / 主题），必填。"},
                 "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
                 "scope": {"type": "string", "description": "作用域标签，必填。"},
-                "milestone": {"type": "boolean", "default": False, "description": "是否为里程碑事件。"},
+                "milestone": {"type": "boolean", "default": False, "description": "是否为里程碑事件；里程碑视为长期保留，TTL 到期也不被 prune 清理。"},
                 "emotion": {"type": "string", "description": "当时主导情绪，仅标注；可空，非字符串归一为无。"},
                 "steps": {"type": "array", "items": {"type": "object"}, "description": "过程步骤：{ step, blocker, attempt, outcome }。"},
                 "summary": {"type": "string", "description": "轨迹摘要。"},
@@ -584,7 +589,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 "subject_kind": {"type": "string", "description": "作用域主体类型，必填。"},
                 "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
                 "scope": {"type": "string", "description": "作用域标签，必填。"},
-                "note": {"type": "string", "description": "缺口位置摘要：哪一步含糊、跳步或未表态；禁止粘贴对话原话。"},
+                "note": {"type": "string", "description": f"缺口位置摘要：哪一步含糊、跳步或未表态（≤{MAX_GAP_NOTE_LEN} 字）；禁止粘贴对话原话。"},
                 "ttl_until": {"type": "string", "description": "可选 TTL（ISO 8601）；可空，不传或为空表示长期保留。"},
             },
             "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope", "note"],
@@ -608,7 +613,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
-        note, err = self._check_str(note, "note", required=True)
+        note, err = self._check_str(note, "note", required=True, max_len=MAX_GAP_NOTE_LEN)
         if err:
             return Err(SdkError(err))
         ttl_dt, err = _parse_ttl(ttl_until)
@@ -726,7 +731,10 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 # 避免先删后写在中间失败时连旧快照一起丢。
                 await self._set_record(record)
                 # 全前缀扫描（兼容新旧 key 结构），内存按类型 / 作用域 / 阶段去重。
-                existing, _ = await self._iter_records()
+                # 读失败的坏记录不参与删旧匹配，记 debug 留待下次合并。
+                existing, failed = await self._iter_records()
+                if failed:
+                    self.logger.debug("快照删旧跳过 {} 条读取失败记录", len(failed))
                 for old_key, old in existing:
                     if (
                         old.get("anchor_kind") == record["anchor_kind"]
@@ -808,6 +816,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
         try:
             async with self._rw_lock:
+                # 全前缀扫描：兼容旧版无类型段的 rec:<rid>；类型 / 作用域 / 阶段
+                # 过滤在内存完成。旧结构数据完成一次性迁移后再考虑按前缀缩扫。
                 existing, failed = await self._iter_records()
         except SdkError as exc:
             return Err(SdkError(str(exc)))
@@ -874,7 +884,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
             async with self._rw_lock:
                 # 按 record_id 在侧车记录里定位（兼容新旧 key 结构）；列举失败
                 # 属于存储故障，单条缺失才报“未找到”，二者不再混为一谈。
-                existing, _ = await self._iter_records()
+                # 读取失败的坏记录进 failed，随 skipped 透传，不再被静默吞掉。
+                existing, failed = await self._iter_records()
                 record: Optional[Dict[str, Any]] = None
                 record_key: Optional[str] = None
                 for key, item in existing:
@@ -882,7 +893,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
                         record, record_key = item, key
                         break
                 if record is None:
-                    return Err(SdkError("未找到记录"))
+                    hint = f"（另有 {len(failed)} 条坏记录读取失败）" if failed else ""
+                    return Err(SdkError(f"未找到记录{hint}"))
                 if not (
                     record.get("subject_kind") == scope_fields["subject_kind"]
                     and record.get("subject_id") == scope_fields["subject_id"]
@@ -894,7 +906,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                     return Err(SdkError(f"删除失败: {deleted.error}"))
         except SdkError as exc:
             return Err(SdkError(str(exc)))
-        return Ok({"deleted": rid})
+        return Ok({"deleted": rid, "skipped": len(failed)})
 
     @plugin_entry(
         id="purge_anchor",
@@ -930,7 +942,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
             return Err(SdkError(err))
         try:
             async with self._rw_lock:
-                existing, _ = await self._iter_records()
+                # 读取失败的坏记录进 failed，随 skipped 透传：隐私清理入口
+                # 不能把读不到的记录既不删也不报。
+                existing, failed = await self._iter_records()
                 targets = [
                     (key, record) for key, record in existing
                     if record.get("anchor_kind") == anchor_kind.strip()
@@ -940,7 +954,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                     and record.get("scope") == scope_fields["scope"]
                 ]
                 purged = 0
-                skipped = 0
+                skipped = len(failed)
                 for key, _ in targets:
                     try:
                         await self._delete_record_by_key(key)
@@ -1007,7 +1021,13 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
     @staticmethod
     def _role_label(role: Any) -> Optional[str]:
-        """把宿主 / SDK 角色标签归一化为 user / character；其余返回 None。"""
+        """把宿主 / SDK 角色标签归一化为 user / character；其余返回 None。
+
+        非字符串（list / dict / 数字等）直接跳过，避免不可哈希值触发
+        ``TypeError``，入口返回结构化 Err 而非原生异常。
+        """
+        if not isinstance(role, str):
+            return None
         if role in _ROLE_USER:
             return "user"
         if role in _ROLE_CHARACTER:
@@ -1076,6 +1096,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         """
         valid: List[Dict[str, Any]] = []
         issues: List[Dict[str, Any]] = []
+        seen: set[str] = set()
         if findings is None or findings == []:
             # 未回填（含空数组）：返回全规则骨架，status 留空待本体判断。
             for rid, meta in REVIEW_RULES.items():
@@ -1099,6 +1120,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
             if rid not in REVIEW_RULES:
                 issues.append({"index": idx, "reason": f"未知规则 {rid!r}"})
                 continue
+            if rid in seen:
+                issues.append({"index": idx, "reason": f"规则 {rid!r} 重复提交，只保留第一条"})
+                continue
             status = finding.get("status")
             if status not in REVIEW_STATUS:
                 issues.append({"index": idx, "reason": f"status 必须是 {REVIEW_STATUS}"})
@@ -1118,6 +1142,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 "evidence": evidence.strip()[:REVIEW_MAX_TEXT],
                 "note": note.strip()[:REVIEW_MAX_TEXT],
             })
+            seen.add(rid)
 
         covered = {item["rule"] for item in valid}
         for rid, meta in REVIEW_RULES.items():
@@ -1216,7 +1241,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "type": "object",
             "properties": {
                 "character_card": {"type": "object", "description": "本体角色卡：性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹。"},
-                "max_turns": {"type": "integer", "default": REVIEW_MAX_TURNS, "description": "最多取回的对话轮次（1–20）。"},
+                "max_turns": {"type": "integer", "default": REVIEW_MAX_TURNS, "description": "最多保留的对话轮次（1–20）。"},
+                "character_name": {"type": "string", "description": "可选：按记录携带的角色名（lanlan_name）过滤，多角色环境避免串对话；不传则不过滤。"},
                 "findings": {"type": "array", "items": {"type": "object"}, "description": "可选：本体已判断的逐条结论 { rule, status, evidence, note }；不传则返回规则骨架。"},
                 "focus": {"type": "string", "description": "可选：本次复盘聚焦点。"},
             },
@@ -1228,6 +1254,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         self,
         character_card: Any,
         max_turns: Any = REVIEW_MAX_TURNS,
+        character_name: Any = None,
         findings: Any = None,
         focus: Any = None,
         **_,
@@ -1243,17 +1270,30 @@ class CompanionReviewerPlugin(NekoPluginBase):
             return Err(SdkError("max_turns 必须是整数"))
         max_turns = max(1, min(max_turns, REVIEW_MAX_TURNS))
 
+        if character_name is not None and not isinstance(character_name, str):
+            return Err(SdkError("character_name 必须是字符串"))
+        target_name = character_name.strip().lower() if isinstance(character_name, str) and character_name.strip() else None
+
+        # 先多取一些再过滤：未知角色 / 空文本 / 其他角色会被丢弃，避免有效轮数
+        # 明显少于请求值；最后仍截取最近 max_turns 轮。
+        fetch_count = min(max_turns * 3, REVIEW_MAX_TURNS * 3)
         try:
-            records = conversations.get(max_count=max_turns)
+            records = conversations.get(max_count=fetch_count)
             if inspect.isawaitable(records):
                 records = await records
         except Exception as exc:  # noqa: BLE001 - 读取失败转明确 Err
             return Err(SdkError(f"读取最近对话失败: {exc}"))
+        if isinstance(records, Ok):
+            records = records.value
         if isinstance(records, Err):
             return Err(SdkError(f"读取最近对话失败: {records.error}"))
 
         dialogue: List[Dict[str, Any]] = []
         for record in (records or []):
+            if target_name is not None:
+                record_name = getattr(record, "lanlan_name", None)
+                if not isinstance(record_name, str) or record_name.strip().lower() != target_name:
+                    continue
             raw_role = getattr(record, "turn_type", None) or getattr(record, "type", None)
             role = self._role_label(raw_role)
             content = getattr(record, "content", None)
@@ -1261,6 +1301,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 continue
             dialogue.append({"role": role, "turn": None, "content": content})
 
+        dialogue = dialogue[-max_turns:]
         return self._run_review(character_card, dialogue, findings, focus)
 
     # ── 摘要投影 ──

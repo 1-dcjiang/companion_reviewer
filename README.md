@@ -71,19 +71,20 @@ companion_reviewer/
 | `record_gap` | 登记复述缺口（含糊 / 跳步 / 未表态），只记位置与哪一步含糊，**不粘贴对话原话**；可选 TTL。 |
 | `record_snapshot` | 登记新手态 / 成熟态快照；同锚点 + 同作用域 + 同阶段只留最新。 |
 | `list_records` | 按锚点 / 类型 / 阶段筛选；作用域三字段必填、等值过滤；带分页与摘要投影；坏记录计数在 `skipped` 透传。 |
-| `delete_record` | 按 record_id 删除单条侧车记录；需核对作用域，跨域拒绝；未找到 / 存储故障 / 跨域三类错误分别返回。 |
-| `purge_anchor` | 清空某锚点（anchor_kind + anchor_id + 作用域）名下侧车记录。 |
+| `delete_record` | 按 record_id 删除单条侧车记录；需核对作用域，跨域拒绝；未找到 / 存储故障 / 跨域三类错误分别返回；读取失败的坏记录随 `skipped` 透出。 |
+| `purge_anchor` | 清空某锚点（anchor_kind + anchor_id + 作用域）名下侧车记录；读失败的坏记录计入 `skipped`，不既不删也不报。 |
 
 定时任务：`prune_expired`（默认 3600s）清理到 TTL 的 trace / gap / snapshot；
 `retained=True`（里程碑 / 长期保留）的记录即使带过期 TTL 也不删；单条坏记录隔离，
-单条删除失败只记日志并继续，不中断整轮清理；`skipped` 为跳过的坏记录 / 保留记录计数。
+单条删除失败只记日志并继续，不中断整轮清理。`skipped` 只统计坏 TTL / 删除失败 /
+异常记录，**不含**被保留的 retained 记录。
 
 ### B. 只读审校层（2 个）
 
 | 入口 id | 作用 |
 | --- | --- |
 | `review_dialogue` | 对照角色卡与最近对话（由本体传入），按 R1–R14 输出逐条审校意见（状态 / 证据 / 提示）+ 总体印象；不写存储。 |
-| `review_recent` | 尝试经宿主 `bus.conversations` 直读最近对话后复用同一套审校；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。角色卡仍由本体传入（SDK 无面向插件的 persona 读接口）。 |
+| `review_recent` | 尝试经宿主 `bus.conversations` 直读最近对话后复用同一套审校；可选 `character_name` 按记录携带的角色名（`lanlan_name`）过滤，多角色环境不串对话；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。角色卡仍由本体传入（当前 SDK 总线未暴露 persona 读取方法，见第七节）。 |
 
 **触发时机**：本体按需主动召唤定向复盘，或攒若干轮后批量复盘；不挂每轮回复
 链路，不增加单轮延迟。纯客观知识问答、任务执行型对话、无角色关系承载的写作
@@ -128,6 +129,9 @@ companion_reviewer/
 }
 ```
 
+> **`retained` 语义**：`retained = milestone` 或未设 TTL。里程碑记录视为长期
+> 保留，prune 不按 TTL 删除；即带 TTL 的里程碑，TTL 对其不生效，到期也不被清理。
+
 ### 作用域规则（隐私隔离）
 
 - **写入必填**：`subject_kind` / `subject_id` / `scope` 三个平铺字段均为非空
@@ -165,11 +169,14 @@ review_input:
 ```
 
 `review_recent` 入参：`character_card`（必填）、`max_turns`（可选，默认 20）、
-`findings`、`focus`；不再传 `recent_dialogue`，对话由插件经宿主总线读取。
+`character_name`（可选，按 `lanlan_name` 过滤）、`findings`、`focus`；不再传
+`recent_dialogue`，对话由插件经宿主总线读取。先多取一些再按角色 / 文本过滤，
+最后截取最近 `max_turns` 轮。
 
-**角色标签归一化**：`user_message` / `instruction` 归为 `user`；
+**角色标签归一化**：`user_message` 归为 `user`；
 `assistant` / `assistant_message` / `reply` / `proactive_reply` 归为 `character`；
-未知角色或空文本轮次跳过，不导致整轮审校失败。
+`instruction`（宿主给角色的主动发言指令）既非用户也非角色回复，归为未知轮次跳过；
+非字符串角色（list / dict / 数字）直接跳过；未知角色或空文本轮次跳过，不导致整轮审校失败。
 
 ### 输出（参考意见，不落地）
 
@@ -178,13 +185,13 @@ review_result:
   summary: <总体印象：规则检查数、存疑 / 偏移数量、缺基线项提示>
   baseline_gaps: [<角色卡缺的基线字段，未代填>]
   dialogue: [<规整后的最近轮次，超上限只留最近 20 轮；仅本轮内存使用>]
-  findings:                     # 上限 14 条，超出的条目记入 issues
+  findings:                     # 上限 14 条，超出或重复的规则记入 issues
     - rule: R3
       group: guard | resonance
       status: pass | caution | drift   # 骨架项为 null，待本体判断
       evidence: "<引用对话原文片段>"
       note: <给本体的参考提示>
-  issues: [<回填结论中非法项或超限项的原因：未知规则 / 状态非法 / 缺证据 / 缺提示 / 超限>]
+  issues: [<回填结论中非法项 / 超限项 / 重复规则的原因：未知规则 / 状态非法 / 缺证据 / 缺提示 / 超限 / 重复提交>]
   disclaimer: 本意见仅供本体参考，最终回应以及记忆、设定调整均由本体决定。
 ```
 
@@ -210,12 +217,16 @@ review_result:
   非法值返回 `Err`；prune 对坏 TTL 记录隔离处理。
 - **查询分页**：`limit` 默认 50、上限 50；过滤后按 `created_at` 倒序再切片；
   `full=false` 时只返回摘要投影，不含 `steps`；`full=true` 返回完整记录
-  （含 `steps`），供受控场景调取；缺口记录不存原话。
+  （含 `steps`），供受控场景调取。
 - **字段与结构上限**：锚点、作用域三字段、情绪标注、快照锚点引用、`steps` 键名
-  与字符串值（含嵌套 list / dict）都受限长；审校结论 evidence / note 上限 1000
-  字，对话轮次上限 20 轮，回填 findings 上限 14 条，角色卡顶层键上限 40 个；
-  `steps` 嵌套深度上限 4、单步骤键数上限 12，超深节点降级为标注字符串，防
-  递归异常。布尔真值兼容 `on` / `enabled` / `是` / `对`。
+  与字符串值（含嵌套 list / dict）都受限长；缺口 `note` 上限 200 字；审校结论
+  evidence / note 上限 1000 字，对话轮次上限 20 轮，回填 findings 上限 14 条、
+  同一规则只保留第一条，角色卡顶层键上限 40 个；`steps` 嵌套深度上限 4、
+  单步骤键数上限 12，超深节点降级为标注字符串，防递归异常。布尔真值兼容
+  `on` / `enabled` / `是` / `对`。
+- **「不存原话」的约束边界**：缺口 `note`、轨迹 `summary`、`steps` 仍是调用方
+  传入的自由文本，插件靠 schema 描述与长度上限约束其不粘贴对话原话，**并非代码
+  强制剥离原文**；若调用方贴入长文本，会受对应字段长度上限裁剪或拒绝。
 - **可序列化预检**：护栏写入前递归校验记录符合 PluginStore 的 JSON 兼容规则；
   审校模块不写存储，返回值均为原生 JSON 类型。
 
@@ -232,9 +243,13 @@ review_result:
 - 召回池 tier 的全部取值、本体条目 id 的真实格式与前缀。
 - 本体是否提供按 id 查条目的通道（侧车锚点存在性校验目前未做）。
 - `bus.conversations` 直读最近对话：本地 SDK 副本提供 `conversations.get(...)`
-  入口，但该取数路径未被现有插件生态使用，也尚未在宿主内联调；取不到时由本体
-  经 `review_dialogue` 传入，对话原文不落盘。
-- persona 读取：本地 SDK 副本没有面向插件的角色卡读取接口，角色卡只能由本体传入。
+  入口（无 `character` / `order` 等过滤参数，角色名过滤只能在插件侧按记录
+  `lanlan_name` 做），该取数路径未被现有插件生态使用，也尚未在宿主内联调；取不到
+  时由本体经 `review_dialogue` 传入，对话原文不落盘。
+- persona 读取：本地 SDK 总线未暴露面向插件的角色卡读取方法（`memory.get` 仅按
+  bucket 取记忆条目），角色卡只能由本体传入；报告提及的 `conversations_v2`、
+  `MemoryClient.get_persona` 与读权限声明目录在当前 SDK 副本均无对应实现，未按
+  其写死调用，待宿主 SDK 升级后复核。
 
 ### 已知取舍与未宿主验证项
 
@@ -251,14 +266,15 @@ review_result:
 ## 八、验证状态
 
 - 入口 `__init__.py` 已通过 `python -m py_compile` 语法检查；仓库 `.venv` 内
-  共 **38** 个确定性单元测试全部通过：护栏 25 个（作用域三字段必填与隔离、并发写
+  共 **44** 个确定性单元测试全部通过：护栏 28 个（作用域三字段必填与隔离、并发写
   不丢、并发同阶段快照收敛、读失败不清空、跨域删除拒绝、TTL 解析、完整字段返回、
   锚点校验、字段长度裁剪、emotion 归一、retained 标记与里程碑豁免、过期清理、
   不可序列化内容拒绝、写入缺域拒绝、跨域快照互不覆盖、删旧失败保留新旧记录、
-  坏 TTL 隔离、坏记录 skipped 透传、删除错误分类等），
-  审校 12 个（规则骨架全覆盖、合法结论补 group、非法结论进 issues、结构非法拒绝、
-  基线缺项标注、长文本裁剪、对话超上限截断、角色标签归一化、findings 上限、
-  嵌套卡片别名、review_recent 能力探测与总线归一化），另 1 个清单冒烟测试；
+  坏 TTL 隔离、坏记录 skipped 透传、删除错误分类、缺口 note 长度约束等），
+  审校 15 个（规则骨架全覆盖、合法结论补 group、非法结论进 issues、结构非法拒绝、
+  基线缺项标注、长文本裁剪、对话超上限截断、角色标签归一化与非字符串跳过、
+  findings 上限与同规则去重、嵌套卡片别名、review_recent 能力探测、总线归一化、
+  角色名过滤、非字符串角色名拒绝），另 1 个清单冒烟测试；
   按宿主 CI 的 ruff 配置检查通过。
 - 尚未在本体宿主内做端到端联调；锚点存在性校验、本体状态联动（条目被合并 / 归档 /
   抑制后侧车孤儿清理）留待接入通道后补充。

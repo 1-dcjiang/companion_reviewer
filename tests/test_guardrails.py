@@ -760,20 +760,22 @@ async def test_review_role_normalization() -> None:
     plugin = _review_plugin()
     dialogue = [
         {"role": "user_message", "content": "用户说的"},
-        {"role": "instruction", "content": "指令"},
+        {"role": "instruction", "content": "宿主主动指令，跳过"},
         {"role": "assistant", "content": "角色回的"},
         {"role": "assistant_message", "content": "角色回的二"},
         {"role": "reply", "content": "角色回的三"},
         {"role": "proactive_reply", "content": "主动回复"},
         {"role": "unknown", "content": "未知角色，跳过"},
         {"role": "character", "content": ""},
+        {"role": ["user"], "content": "非字符串角色，跳过"},
+        {"role": {"role": "user"}, "content": "非字符串角色，跳过"},
     ]
 
     result = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=dialogue)
 
     assert result.is_ok()
     roles = [turn["role"] for turn in result.value["dialogue"]]
-    assert roles == ["user", "user", "character", "character", "character", "character"]
+    assert roles == ["user", "character", "character", "character", "character"]
 
 
 @pytest.mark.plugin_unit
@@ -847,10 +849,11 @@ async def test_list_records_reports_skipped() -> None:
 
 
 class _FakeConversation:
-    def __init__(self, turn_type: str, content: str) -> None:
+    def __init__(self, turn_type: str, content: str, lanlan_name: str | None = "小兰") -> None:
         self.turn_type = turn_type
         self.type = turn_type
         self.content = content
+        self.lanlan_name = lanlan_name
 
 
 class _FakeConversations:
@@ -893,4 +896,92 @@ async def test_review_recent_reads_bus_and_normalizes() -> None:
     dialogue = result.value["dialogue"]
     assert [turn["role"] for turn in dialogue] == ["user", "character"]
     assert dialogue[0]["content"] == "最近有点累"
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_filters_by_character_name() -> None:
+    """传入角色名时按 lanlan_name 过滤，多角色环境不串对话。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([
+        _FakeConversation("user_message", "给小兰的话", lanlan_name="小兰"),
+        _FakeConversation("assistant_message", "小兰回应", lanlan_name="小兰"),
+        _FakeConversation("user_message", "给另一个角色的话", lanlan_name="阿泽"),
+        _FakeConversation("assistant_message", "阿泽回应", lanlan_name="阿泽"),
+    ]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL, character_name="小兰", max_turns=10)
+
+    assert result.is_ok()
+    dialogue = result.value["dialogue"]
+    assert [turn["content"] for turn in dialogue] == ["给小兰的话", "小兰回应"]
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_rejects_non_string_character_name() -> None:
+    """character_name 非字符串返回结构化 Err，不抛原生异常。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL, character_name=["小兰"])
+
+    assert result.is_err()
+    assert "character_name" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_delete_reports_read_failure_hint() -> None:
+    """列举阶段读取失败的坏记录随未找到提示透出，不再静默吞掉。"""
+    store = _FailingGetStore()
+    plugin = _plugin(store)
+    await plugin.record_trace(anchor_kind="fact", anchor_id="a", summary="x", **PRIVATE)
+
+    result = await plugin.delete_record(record_id="nope", **PRIVATE)
+
+    assert result.is_err()
+    assert "坏记录读取失败" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_purge_reports_read_failure_skipped() -> None:
+    """隐私清理入口读不到的记录计入 skipped，既不删也不报的情况消除。"""
+    store = _FailingGetStore()
+    plugin = _plugin(store)
+    await plugin.record_trace(anchor_kind="fact", anchor_id="a", summary="x", **PRIVATE)
+
+    result = await plugin.purge_anchor(anchor_kind="fact", anchor_id="a", **PRIVATE)
+
+    assert result.is_ok()
+    assert result.value["purged"] == 0
+    assert result.value["skipped"] >= 1
+
+
+@pytest.mark.plugin_unit
+async def test_review_findings_dedupe_same_rule() -> None:
+    """同一规则重复提交只保留第一条，重复项记入 issues。"""
+    plugin = _review_plugin()
+    findings = [
+        {"rule": "R1", "status": "caution", "evidence": "证据一", "note": "提示一"},
+        {"rule": "R1", "status": "drift", "evidence": "证据二", "note": "提示二"},
+    ]
+
+    result = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=DIALOGUE, findings=findings)
+
+    assert result.is_ok()
+    valid_rules = [f["rule"] for f in result.value["findings"] if f["status"] is not None]
+    assert valid_rules.count("R1") == 1
+    assert any("重复提交" in issue["reason"] for issue in result.value["issues"])
+
+
+@pytest.mark.plugin_unit
+async def test_record_gap_note_length_rejected() -> None:
+    """缺口 note 超长（>200 字）返回 Err，自由文本不夹带长原话。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    result = await plugin.record_gap(
+        anchor_kind="fact", anchor_id="a", note="嘴" * 201, **PRIVATE,
+    )
+
+    assert result.is_err()
+    assert "超长" in str(result.error)
 
