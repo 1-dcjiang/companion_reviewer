@@ -47,6 +47,12 @@ MAX_TEXT_LEN = 2000
 MAX_LIST_ITEMS = 50
 DEFAULT_LIMIT = 50
 MAX_STEP_FIELD_LEN = 200
+# 标识类字段长度上限：锚点、作用域主体、情绪标注、锚点引用。
+MAX_ANCHOR_LEN = 120
+MAX_SCOPE_LEN = 120
+MAX_EMOTION_LEN = 40
+MAX_ANCHOR_REF_LEN = 120
+MAX_STEP_KEY_LEN = 80
 
 
 def _now_iso() -> str:
@@ -54,8 +60,11 @@ def _now_iso() -> str:
 
 
 def _parse_ttl(value: Optional[str]) -> Tuple[Optional[datetime], Optional[str]]:
-    """解析 TTL；naive 时间按 UTC 处理，``Z`` 结尾按 UTC，非法值返回错误信息。"""
-    if value is None or value == "":
+    """解析 TTL；naive 时间按 UTC 处理，``Z`` 结尾按 UTC，非法值返回错误信息。
+
+    ``None`` 或纯空白视为未设置（长期保留），不按非法处理。
+    """
+    if value is None or (isinstance(value, str) and value.strip() == ""):
         return None, None
     if not isinstance(value, str):
         return None, "ttl_until 必须是 ISO 8601 字符串"
@@ -77,8 +86,11 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
 
     def __init__(self, ctx):
         super().__init__(ctx)
-        # 沿用基类的 logger 兜底（ctx.logger 可能为 None，基类已用 or self.get_logger() 处理）。
-        # 锁在首次使用时按当前事件循环懒创建，避免跨循环绑定问题。
+        # 入口读写互斥用 asyncio.Lock：这些入口都跑在主命令循环上，同循环竞争安全。
+        # 定时器 prune 在独立线程 / 独立事件循环执行，故意不持这把锁（每条记录
+        # 独立存储键，只删过期条目，与写入天然不冲突），避免跨循环共用 asyncio.Lock
+        # 触发 "attached to a different loop"；不使用阻塞式 threading.Lock，以免在
+        # 含 await 的临界区阻塞事件循环。
         self._lock_instance: Optional[asyncio.Lock] = None
 
     @property
@@ -114,7 +126,8 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         return bool(value)
 
     @staticmethod
-    def _check_str_list(value: Any, field: str, *, max_items: int = MAX_LIST_ITEMS
+    def _check_str_list(value: Any, field: str, *, max_items: int = MAX_LIST_ITEMS,
+                        max_item_len: int = MAX_ANCHOR_REF_LEN
                         ) -> Tuple[Optional[List[str]], Optional[str]]:
         if value is None:
             return [], None
@@ -125,6 +138,8 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         for item in value:
             if not isinstance(item, str):
                 return None, f"{field} 元素必须是字符串"
+            if len(item.strip()) > max_item_len:
+                return None, f"{field} 元素超长（≤{max_item_len} 字）"
         return [item.strip() for item in value if item.strip()], None
 
     @staticmethod
@@ -144,13 +159,29 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
     @staticmethod
     def _check_scope(subject_kind: Any, subject_id: Any, scope: Any
                      ) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
-        """作用域三字段必填且为非空字符串。"""
+        """作用域三字段必填、非空、长度受限。"""
         out: Dict[str, str] = {}
         for field, value in (("subject_kind", subject_kind), ("subject_id", subject_id), ("scope", scope)):
             if not isinstance(value, str) or not value.strip():
                 return None, f"{field} 必填且必须是非空字符串"
+            if len(value.strip()) > MAX_SCOPE_LEN:
+                return None, f"{field} 超长（≤{MAX_SCOPE_LEN} 字）"
             out[field] = value.strip()
         return out, None
+
+    @staticmethod
+    def _clip_step_value(value: Any) -> Any:
+        """递归裁剪步骤内字符串：顶层 / 嵌套 list / dict 中的字符串都受限长。"""
+        if isinstance(value, str):
+            return value[:MAX_STEP_FIELD_LEN]
+        if isinstance(value, list):
+            return [MemoryGuardrailsPlugin._clip_step_value(v) for v in value]
+        if isinstance(value, dict):
+            return {
+                str(k)[:MAX_STEP_KEY_LEN]: MemoryGuardrailsPlugin._clip_step_value(v)
+                for k, v in value.items()
+            }
+        return value
 
     @staticmethod
     def _sanitize_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -158,7 +189,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         cleaned: List[Dict[str, Any]] = []
         for item in steps:
             cleaned.append({
-                key: (value[:MAX_STEP_FIELD_LEN] if isinstance(value, str) else value)
+                str(key)[:MAX_STEP_KEY_LEN]: MemoryGuardrailsPlugin._clip_step_value(value)
                 for key, value in item.items()
             })
         return cleaned
@@ -192,32 +223,38 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
     def _check_anchor(anchor_kind: Any, anchor_id: Any) -> Optional[str]:
         if not isinstance(anchor_kind, str) or not anchor_kind.strip():
             return "anchor_kind 必须是非空字符串（自由标签，不写死枚举）"
+        if len(anchor_kind.strip()) > MAX_ANCHOR_LEN:
+            return f"anchor_kind 超长（≤{MAX_ANCHOR_LEN} 字）"
         if not isinstance(anchor_id, str) or not anchor_id.strip():
             return "anchor_id 不能为空；关联只存本体条目 id"
+        if len(anchor_id.strip()) > MAX_ANCHOR_LEN:
+            return f"anchor_id 超长（≤{MAX_ANCHOR_LEN} 字）"
         return None
 
     # ── 持久化：每条记录一个 key，列举时逐条读取，不做整表重写 ──
 
-    async def _iter_records(self) -> List[Tuple[str, Dict[str, Any]]]:
+    async def _iter_records(self) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
         """列举全部侧车记录。
 
-        读失败（列举失败）抛 SdkError，由入口转成 Err；单条坏记录跳过且不回写，
-        避免读异常把历史数据清空。
+        返回 ``(records, failed_keys)``：列举失败抛 SdkError，由入口转成 Err；
+        单条坏记录跳过、不回写，其 key 进 ``failed_keys`` 供调用方统计跳过量。
         """
         keys_r = await self.store.keys(RECORD_PREFIX)
         if isinstance(keys_r, Err):
             raise SdkError(f"列举侧车记录失败: {keys_r.error}")
         keys = keys_r.value or []
         out: List[Tuple[str, Dict[str, Any]]] = []
+        failed: List[str] = []
         for key in keys:
             r = await self.store.get(key)
             if isinstance(r, Err):
                 self.logger.warning("读取侧车记录失败 key={}: {}", key, r.error)
+                failed.append(key)
                 continue
             value = r.value
             if isinstance(value, dict):
                 out.append((key, value))
-        return out
+        return out, failed
 
     async def _set_record(self, record: Dict[str, Any]) -> None:
         bad = self._check_jsonable(record)
@@ -238,12 +275,12 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
     @lifecycle(id="startup")
     async def on_startup(self, **_):
         # 与 memo_reminder 一致：init 阶段 store 被关闭时兜底打开，避免启动显示
-        # 0 条、写入却报错（M1）。
+        # 0 条、写入却报错。
         if not self.store.enabled:
             self.store.enabled = True
             self.logger.info("MemoryGuardrails store force-enabled at startup")
         try:
-            records = await self._iter_records()
+            records, _ = await self._iter_records()
         except SdkError as exc:
             return Err(SdkError(f"启动读取侧车失败: {exc}"))
         self.logger.info("MemoryGuardrails started, {} sidecar records", len(records))
@@ -272,7 +309,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 "subject_id": {"type": "string", "description": "作用域主体 id，必填。"},
                 "scope": {"type": "string", "description": "作用域标签，必填。"},
                 "milestone": {"type": "boolean", "default": False, "description": "是否为里程碑事件。"},
-                "emotion": {"type": "string", "description": "当时主导情绪，仅标注；可空，不传记为无。"},
+                "emotion": {"type": "string", "description": "当时主导情绪，仅标注；可空，非字符串归一为无。"},
                 "steps": {"type": "array", "items": {"type": "object"}, "description": "过程步骤：{ step, blocker, attempt, outcome }。"},
                 "summary": {"type": "string", "description": "轨迹摘要。"},
                 "ttl_until": {"type": "string", "description": "保留截止时间（ISO 8601）；可空，不传或为空表示长期保留。"},
@@ -312,7 +349,10 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         if err:
             return Err(SdkError(err))
         milestone = self._check_bool(milestone)
-        emotion_value = emotion if isinstance(emotion, str) and emotion.strip() else None
+        if isinstance(emotion, str) and emotion.strip():
+            emotion_value = emotion.strip()[:MAX_EMOTION_LEN]
+        else:
+            emotion_value = None
 
         trace = {
             "milestone": milestone,
@@ -507,7 +547,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 # 先写新快照，成功后再删同锚点 + 同作用域 + 同阶段的旧快照；
                 # 避免先删后写在中间失败时连旧快照一起丢。
                 await self._set_record(record)
-                existing = await self._iter_records()
+                existing, _ = await self._iter_records()
                 for old_key, old in existing:
                     if (
                         old.get("anchor_kind") == record["anchor_kind"]
@@ -519,7 +559,12 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                         and (old.get("stage_snapshot") or {}).get("stage") == stage
                         and old.get("record_id") != record["record_id"]
                     ):
-                        await self._delete_record_by_key(old_key)
+                        # 旧快照删除失败只记日志并继续：新记录已落盘即成功，
+                        # 残留的旧快照会在下次同阶段写入时被合并。
+                        try:
+                            await self._delete_record_by_key(old_key)
+                        except SdkError as del_exc:
+                            self.logger.warning("删除旧快照失败 key={}: {}", old_key, del_exc)
         except SdkError as exc:
             return Err(SdkError(str(exc)))
         return Ok({"record_id": record["record_id"], "record_kind": "snapshot"})
@@ -540,13 +585,14 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 "anchor_kind": {"type": "string", "description": "可选：按锚点类型过滤。"},
                 "record_kind": {"type": "string", "enum": list(RECORD_KINDS), "description": "可选：trace / gap / snapshot。"},
                 "stage": {"type": "string", "enum": list(STAGES), "description": "可选：仅快照按 novice / expert 过滤。"},
-                "subject_kind": {"type": "string", "description": "可选：按作用域主体类型过滤。"},
-                "subject_id": {"type": "string", "description": "可选：按作用域主体 id 过滤。"},
-                "scope": {"type": "string", "description": "可选：按作用域标签过滤。"},
+                "subject_kind": {"type": "string", "description": "必填：按作用域主体类型等值过滤。"},
+                "subject_id": {"type": "string", "description": "必填：按作用域主体 id 等值过滤。"},
+                "scope": {"type": "string", "description": "必填：按作用域标签等值过滤。"},
                 "limit": {"type": "integer", "default": DEFAULT_LIMIT, "description": "返回条数上限。"},
                 "offset": {"type": "integer", "default": 0, "description": "分页偏移。"},
                 "full": {"type": "boolean", "default": False, "description": "是否返回完整字段（含 steps / 原话）。"},
             },
+            "required": ["subject_kind", "subject_id", "scope"],
         },
         llm_result_fields=["count", "records"],
     )
@@ -568,6 +614,9 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             return Err(SdkError(f"record_kind 必须是 {RECORD_KINDS} 之一"))
         if stage and stage not in STAGES:
             return Err(SdkError(f"stage 必须是 {STAGES} 之一"))
+        scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
+        if err:
+            return Err(SdkError(err))
         try:
             limit = int(limit)
             offset = int(offset)
@@ -580,7 +629,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
 
         try:
             async with self._rw_lock:
-                existing = await self._iter_records()
+                existing, _ = await self._iter_records()
         except SdkError as exc:
             return Err(SdkError(str(exc)))
 
@@ -592,13 +641,13 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                 continue
             if record_kind and record.get("record_kind") != record_kind:
                 continue
-            # scope 是主作用域键：未传只返回空作用域记录（隐私硬规则）；
-            # subject_kind / subject_id 是细分主体：未传不过滤。
-            if not self._scope_match(record, "scope", scope):
+            # 三字段严格等值：查询与写入 / 删除 / 清理口径一致，
+            # 杜绝只传 scope 跨主体（private 跨用户、group 跨群）返回。
+            if record.get("subject_kind") != scope_fields["subject_kind"]:
                 continue
-            if subject_kind and record.get("subject_kind") != subject_kind:
+            if record.get("subject_id") != scope_fields["subject_id"]:
                 continue
-            if subject_id and record.get("subject_id") != subject_id:
+            if record.get("scope") != scope_fields["scope"]:
                 continue
             if stage and (record.get("stage_snapshot") or {}).get("stage") != stage:
                 continue
@@ -609,14 +658,6 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         page = filtered[offset:offset + limit]
         records = [self._summary(r) for r in page] if not full else page
         return Ok({"count": len(filtered), "records": records})
-
-    @staticmethod
-    def _scope_match(record: Dict[str, Any], field: str, requested: Optional[str]) -> bool:
-        """主作用域匹配：传入了就等值过滤；未传则只返回该字段为空的记录。"""
-        actual = record.get(field)
-        if requested:
-            return actual == requested
-        return actual is None or actual == ""
 
     # ── 入口：删除 / 清理 ──
 
@@ -652,23 +693,21 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
         key = f"{RECORD_PREFIX}{record_id.strip()}"
         try:
             async with self._rw_lock:
-                existing = await self._iter_records()
-                match = next(
-                    ((k, r) for k, r in existing if k == key),
-                    None,
-                )
-                if match is None:
+                # 直接按 key 读，不再为找一条记录遍历全库。
+                r = await self.store.get(key)
+                if isinstance(r, Err):
                     return Err(SdkError(f"未找到记录: {record_id}"))
-                _, record = match
+                record = r.value
                 if not (
-                    record.get("subject_kind") == scope_fields["subject_kind"]
+                    isinstance(record, dict)
+                    and record.get("subject_kind") == scope_fields["subject_kind"]
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
                 ):
                     return Err(SdkError("记录作用域不匹配，拒绝跨作用域删除"))
-                r = await self.store.delete(key)
-            if isinstance(r, Err):
-                return Err(SdkError(f"删除失败: {r.error}"))
+                deleted = await self.store.delete(key)
+                if isinstance(deleted, Err):
+                    return Err(SdkError(f"删除失败: {deleted.error}"))
         except SdkError as exc:
             return Err(SdkError(str(exc)))
         return Ok({"deleted": record_id.strip()})
@@ -707,7 +746,7 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
             return Err(SdkError(err))
         try:
             async with self._rw_lock:
-                existing = await self._iter_records()
+                existing, _ = await self._iter_records()
                 targets = [
                     (key, record) for key, record in existing
                     if record.get("anchor_kind") == anchor_kind.strip()
@@ -716,41 +755,52 @@ class MemoryGuardrailsPlugin(NekoPluginBase):
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
                 ]
+                purged = 0
+                skipped = 0
                 for key, _ in targets:
-                    await self._delete_record_by_key(key)
+                    try:
+                        await self._delete_record_by_key(key)
+                        purged += 1
+                    except SdkError as del_exc:
+                        self.logger.warning("清理锚点记录失败 key={}: {}", key, del_exc)
+                        skipped += 1
         except SdkError as exc:
             return Err(SdkError(str(exc)))
-        return Ok({"purged": len(targets)})
+        return Ok({"purged": purged, "skipped": skipped})
 
     # ── 定时清理过期记录 ──
 
     @timer_interval(id="prune_expired", seconds=3600, auto_start=True)
     async def prune_expired(self, **_):
-        """清理到 TTL 的 trace / gap / snapshot；坏记录逐条隔离，不影响其余记录。"""
+        """清理到 TTL 的 trace / gap / snapshot；坏记录逐条隔离，不影响其余记录。
+
+        每条记录独立存储键，prune 只删过期条目，与写入天然不冲突，因此不持有
+        入口读改写锁（避免定时器线程与主循环跨事件循环竞争同一把锁）。
+        """
         try:
-            async with self._rw_lock:
-                existing = await self._iter_records()
-                now = datetime.now(timezone.utc)
-                removed = 0
-                for key, record in existing:
-                    try:
-                        ttl = self._record_ttl(record)
-                        if ttl is None:
-                            continue
-                        expires_at, parse_err = _parse_ttl(ttl)
-                        if parse_err or expires_at is None:
-                            self.logger.warning("跳过坏 TTL 侧车记录 key={}: {}", key, parse_err)
-                            continue
-                        if expires_at < now:
-                            # 单条删除失败只记日志并继续，不中断整轮清理。
-                            try:
-                                await self._delete_record_by_key(key)
-                                removed += 1
-                            except SdkError as del_exc:
-                                self.logger.warning("删除过期记录失败 key={}: {}", key, del_exc)
-                    except Exception as exc:  # noqa: BLE001 - 单条坏记录隔离
-                        self.logger.warning("跳过坏侧车记录 key={}: {}", key, exc)
+            existing, _ = await self._iter_records()
+            now = datetime.now(timezone.utc)
+            removed = 0
+            for key, record in existing:
+                try:
+                    ttl = self._record_ttl(record)
+                    if ttl is None:
                         continue
+                    expires_at, parse_err = _parse_ttl(ttl)
+                    if parse_err or expires_at is None:
+                        # 坏 TTL 长期保留在库里，每轮只打 debug，避免每小时刷 warning。
+                        self.logger.debug("跳过坏 TTL 侧车记录 key={}: {}", key, parse_err)
+                        continue
+                    if expires_at < now:
+                        # 单条删除失败只记日志并继续，不中断整轮清理。
+                        try:
+                            await self._delete_record_by_key(key)
+                            removed += 1
+                        except SdkError as del_exc:
+                            self.logger.warning("删除过期记录失败 key={}: {}", key, del_exc)
+                except Exception as exc:  # noqa: BLE001 - 单条坏记录隔离
+                    self.logger.warning("跳过坏侧车记录 key={}: {}", key, exc)
+                    continue
         except SdkError as exc:
             return Err(SdkError(str(exc)))
         if removed > 0:

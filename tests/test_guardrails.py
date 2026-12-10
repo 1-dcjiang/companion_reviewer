@@ -31,6 +31,9 @@ class _Logger:
     def warning(self, *args: Any, **kwargs: Any) -> None:
         pass
 
+    def debug(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
     def exception(self, *args: Any, **kwargs: Any) -> None:
         pass
 
@@ -91,6 +94,14 @@ class _FailingGetStore(_Store):
         return Err(SdkError("simulated get failure"))
 
 
+class _FailingDeleteStore(_Store):
+    """delete 失败：验证快照删旧不影响新记录，残留旧记录下次再合并。"""
+
+    async def delete(self, key: str) -> Any:
+        await asyncio.sleep(0)
+        return Err(SdkError("simulated delete failure"))
+
+
 def _plugin(store: _Store) -> MemoryGuardrailsPlugin:
     plugin = MemoryGuardrailsPlugin.__new__(MemoryGuardrailsPlugin)
     plugin.ctx = _Ctx()
@@ -116,7 +127,7 @@ async def test_record_trace_and_summary_projection() -> None:
     )
 
     assert result.is_ok()
-    listing = await plugin.list_records(scope="private")
+    listing = await plugin.list_records(**PRIVATE)
     assert listing.is_ok()
     body = listing.value
     assert body["count"] == 1
@@ -140,7 +151,7 @@ async def test_list_by_stage_does_not_crash_with_trace() -> None:
     )
     assert snap.is_ok()
 
-    listing = await plugin.list_records(stage="novice", scope="private")
+    listing = await plugin.list_records(stage="novice", **PRIVATE)
     assert listing.is_ok()
     body = listing.value
     assert body["count"] == 1
@@ -202,7 +213,7 @@ async def test_get_failure_skipped_not_wiped() -> None:
     store = _FailingGetStore({"rec:good": good})
     plugin = _plugin(store)
 
-    listing = await plugin.list_records(scope="private")
+    listing = await plugin.list_records(**PRIVATE)
     assert listing.is_ok()
     # get 失败的记录拿不到，未被回写清空。
     assert listing.value["count"] == 0
@@ -223,7 +234,7 @@ async def test_concurrent_writes_no_loss() -> None:
     results = await asyncio.gather(*(one(i) for i in range(10)))
     assert all(r.is_ok() for r in results)
 
-    listing = await plugin.list_records(scope="private")
+    listing = await plugin.list_records(**PRIVATE)
     assert listing.is_ok()
     assert listing.value["count"] == 10
 
@@ -243,7 +254,7 @@ async def test_concurrent_snapshot_same_stage_collapses() -> None:
     results = await asyncio.gather(*(one(i) for i in range(5)))
     assert all(r.is_ok() for r in results)
 
-    listing = await plugin.list_records(scope="private", record_kind="snapshot")
+    listing = await plugin.list_records(record_kind="snapshot", **PRIVATE)
     assert listing.is_ok()
     assert listing.value["count"] == 1
 
@@ -261,8 +272,8 @@ async def test_scope_filter_isolation() -> None:
         anchor_kind="fact", anchor_id="shared", note="私聊缺口", **PRIVATE,
     )
 
-    group = await plugin.list_records(scope="group")
-    private = await plugin.list_records(scope="private")
+    group = await plugin.list_records(**GROUP)
+    private = await plugin.list_records(**PRIVATE)
     assert group.value["count"] == 1
     assert private.value["count"] == 1
     assert group.value["records"][0]["gap_note"] == "群里缺口"
@@ -270,23 +281,25 @@ async def test_scope_filter_isolation() -> None:
 
 
 @pytest.mark.plugin_unit
-async def test_missing_scope_returns_only_unscoped() -> None:
-    """不传作用域时只返空作用域记录，群聊记录不泄露到私聊查询。"""
-    unscoped = {"record_id": "u", "anchor_id": "x", "record_kind": "gap",
-                "subject_kind": None, "subject_id": None, "scope": None}
+async def test_list_requires_scope_fields() -> None:
+    """查询三字段必填：缺任一返回 Err，不再静默返空结果；传域后只返同主体记录。"""
+    private = {"record_id": "u", "anchor_id": "x", "record_kind": "gap",
+               "subject_kind": "private", "subject_id": "u1", "scope": "private"}
     group = {"record_id": "g", "anchor_id": "x", "record_kind": "gap",
              "subject_kind": "group", "subject_id": "g1", "scope": "group"}
-    store = _Store({"rec:u": unscoped, "rec:g": group})
+    store = _Store({"rec:u": private, "rec:g": group})
     plugin = _plugin(store)
 
-    # 不传 scope：只能看到空域那条。
+    # 不传三字段：直接拒绝，不返回 count: 0 的空结果误导模型。
     default_list = await plugin.list_records()
-    assert default_list.is_ok()
-    assert default_list.value["count"] == 1
-    assert default_list.value["records"][0]["record_id"] == "u"
+    assert default_list.is_err()
 
-    # 传 group：只看到群域那条。
-    group_list = await plugin.list_records(scope="group")
+    # 传私聊域：只看到 u1 那条，跨群记录不泄露。
+    private_list = await plugin.list_records(**PRIVATE)
+    assert private_list.value["count"] == 1
+    assert private_list.value["records"][0]["record_id"] == "u"
+
+    group_list = await plugin.list_records(**GROUP)
     assert group_list.value["count"] == 1
     assert group_list.value["records"][0]["record_id"] == "g"
 
@@ -308,7 +321,7 @@ async def test_delete_rejects_wrong_scope() -> None:
     right = await plugin.delete_record(rid, **PRIVATE)
     assert right.is_ok()
 
-    after = await plugin.list_records(scope="private")
+    after = await plugin.list_records(**PRIVATE)
     assert after.value["count"] == 0
 
 
@@ -326,7 +339,7 @@ async def test_purge_anchor_scoped() -> None:
     assert purged.is_ok()
     assert purged.value["purged"] == 2
 
-    group_left = await plugin.list_records(scope="group")
+    group_left = await plugin.list_records(**GROUP)
     assert group_left.value["count"] == 1
 
 
@@ -344,7 +357,7 @@ async def test_full_return_contains_steps_and_source() -> None:
         anchor_kind="fact", anchor_id="a1", note="跳步", source="当时原话片段", **PRIVATE,
     )
 
-    listing = await plugin.list_records(scope="private", full=True)
+    listing = await plugin.list_records(full=True, **PRIVATE)
     assert listing.is_ok()
     by_kind = {r["record_kind"]: r for r in listing.value["records"]}
 
@@ -365,7 +378,7 @@ async def test_anchor_validation_rejects_empty() -> None:
     assert bad_kind.is_err()
     assert bad_id.is_err()
 
-    listing = await plugin.list_records(scope="private")
+    listing = await plugin.list_records(**PRIVATE)
     assert listing.value["count"] == 0
 
 
@@ -381,7 +394,7 @@ async def test_steps_long_field_truncated() -> None:
     )
     assert saved.is_ok()
 
-    listing = await plugin.list_records(scope="private", full=True)
+    listing = await plugin.list_records(full=True, **PRIVATE)
     record = listing.value["records"][0]
     step = record["process_trace"]["steps"][0]
     assert len(step["step"]) == 200
@@ -398,7 +411,7 @@ async def test_emotion_non_string_normalized_to_none() -> None:
     )
     assert saved.is_ok()
 
-    listing = await plugin.list_records(scope="private", full=True)
+    listing = await plugin.list_records(full=True, **PRIVATE)
     record = listing.value["records"][0]
     assert record["process_trace"]["emotion"] is None
 
@@ -421,7 +434,7 @@ async def test_retained_flag() -> None:
     )
     assert milestone.is_ok() and long_term.is_ok() and ttl.is_ok()
 
-    listing = await plugin.list_records(scope="private", full=True)
+    listing = await plugin.list_records(full=True, **PRIVATE)
     retained = {r["anchor_id"]: r["process_trace"]["retained"] for r in listing.value["records"]}
     assert retained["m"] is True
     assert retained["l"] is True
@@ -447,7 +460,7 @@ async def test_prune_removes_expired_record() -> None:
     assert pruned.is_ok()
     assert pruned.value["removed"] == 1
 
-    listing = await plugin.list_records(scope="private")
+    listing = await plugin.list_records(**PRIVATE)
     assert listing.value["count"] == 1
     assert listing.value["records"][0]["anchor_id"] == "fresh"
 
@@ -464,6 +477,111 @@ async def test_non_jsonable_steps_rejected() -> None:
     )
     assert result.is_err()
 
-    listing = await plugin.list_records(scope="private")
+    listing = await plugin.list_records(**PRIVATE)
     assert listing.value["count"] == 0
+
+
+@pytest.mark.plugin_unit
+async def test_record_missing_scope_rejected() -> None:
+    """写入缺三字段任一返回 Err，不落盘。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    trace = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1", summary="轨迹",
+        subject_kind="private", subject_id="u1", scope=None,
+    )
+    gap = await plugin.record_gap(
+        anchor_kind="fact", anchor_id="a1", note="缺口",
+        subject_kind="private", subject_id=None, scope="private",
+    )
+    snap = await plugin.record_snapshot(
+        anchor_kind="fact", anchor_id="a1", stage="novice", summary="快照",
+        subject_kind=None, subject_id="u1", scope="private",
+    )
+    assert trace.is_err() and gap.is_err() and snap.is_err()
+    assert store.data == {}
+
+
+@pytest.mark.plugin_unit
+async def test_snapshot_diff_scope_not_collapsed() -> None:
+    """同锚点同阶段、不同主体 / 作用域的快照互不覆盖，两条都保留。"""
+    store = _Store()
+    plugin = _plugin(store)
+
+    await plugin.record_snapshot(
+        anchor_kind="fact", anchor_id="shared", stage="novice",
+        summary="私聊新手态", **PRIVATE,
+    )
+    await plugin.record_snapshot(
+        anchor_kind="fact", anchor_id="shared", stage="novice",
+        summary="群聊新手态", **GROUP,
+    )
+
+    private = await plugin.list_records(record_kind="snapshot", **PRIVATE)
+    group = await plugin.list_records(record_kind="snapshot", **GROUP)
+    assert private.value["count"] == 1
+    assert group.value["count"] == 1
+    assert private.value["records"][0]["summary"] == "私聊新手态"
+    assert group.value["records"][0]["summary"] == "群聊新手态"
+
+
+@pytest.mark.plugin_unit
+async def test_snapshot_old_delete_failure_keeps_records() -> None:
+    """删旧快照失败时，新记录已落盘、旧记录未被误删。"""
+    old = {
+        "record_id": "old", "anchor_kind": "fact", "anchor_id": "a1",
+        "record_kind": "snapshot",
+        "subject_kind": "private", "subject_id": "u1", "scope": "private",
+        "process_trace": None, "remember_gap": None,
+        "stage_snapshot": {"stage": "novice", "summary": "旧快照", "anchors": [], "ttl_until": None},
+        "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    store = _FailingDeleteStore({"rec:old": old})
+    plugin = _plugin(store)
+
+    saved = await plugin.record_snapshot(
+        anchor_kind="fact", anchor_id="a1", stage="novice",
+        summary="新快照", **PRIVATE,
+    )
+    # 删旧失败不阻断本次写入，接口仍返回 Ok。
+    assert saved.is_ok()
+    listing = await plugin.list_records(record_kind="snapshot", **PRIVATE)
+    # 新记录与残留旧记录都在，下次同阶段写入再合并。
+    assert listing.value["count"] == 2
+    summaries = {r["summary"] for r in listing.value["records"]}
+    assert summaries == {"旧快照", "新快照"}
+
+
+@pytest.mark.plugin_unit
+async def test_prune_skips_bad_ttl() -> None:
+    """坏 TTL 记录被隔离跳过；其余已过期记录正常删除。"""
+    bad_gap = {
+        "record_id": "bad", "anchor_kind": "fact", "anchor_id": "bad",
+        "record_kind": "gap",
+        "subject_kind": "private", "subject_id": "u1", "scope": "private",
+        "process_trace": None, "stage_snapshot": None,
+        "remember_gap": {"gap_flag": True, "note": "坏 TTL", "source": "", "detected_at": "",
+                         "ttl_until": "not-a-time"},
+        "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    expired_trace = {
+        "record_id": "exp", "anchor_kind": "fact", "anchor_id": "exp",
+        "record_kind": "trace",
+        "subject_kind": "private", "subject_id": "u1", "scope": "private",
+        "remember_gap": None, "stage_snapshot": None,
+        "process_trace": {"milestone": False, "emotion": None, "steps": [], "summary": "过期",
+                          "ttl_until": "2000-01-01T00:00:00", "retained": False},
+        "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    store = _Store({"rec:bad": bad_gap, "rec:exp": expired_trace})
+    plugin = _plugin(store)
+
+    pruned = await plugin.prune_expired()
+    assert pruned.is_ok()
+    assert pruned.value["removed"] == 1
+
+    listing = await plugin.list_records(**PRIVATE)
+    assert listing.value["count"] == 1
+    assert listing.value["records"][0]["record_id"] == "bad"
 
