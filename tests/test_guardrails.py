@@ -20,6 +20,7 @@ _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
 CompanionReviewerPlugin = _MOD.CompanionReviewerPlugin
 REVIEW_RULES = _MOD.REVIEW_RULES
+UNKNOWN_LANLAN = _MOD.UNKNOWN_LANLAN
 
 PRIVATE = dict(subject_kind="private", subject_id="u1", scope="private")
 GROUP = dict(subject_kind="group", subject_id="g1", scope="group")
@@ -40,6 +41,9 @@ class _Logger:
 
 
 class _Ctx:
+    def __init__(self, current_lanlan: Optional[str] = "lanlan_A") -> None:
+        self.current_lanlan = current_lanlan
+
     def push_message(self, **kwargs: Any) -> Dict[str, Any]:
         return {"ok": True}
 
@@ -115,9 +119,10 @@ class _FakeConfig:
         return self._cfg
 
 
-def _plugin(store: _Store, config: Optional[_FakeConfig] = None) -> CompanionReviewerPlugin:
+def _plugin(store: _Store, config: Optional[_FakeConfig] = None,
+            lanlan: Optional[str] = "lanlan_A") -> CompanionReviewerPlugin:
     plugin = CompanionReviewerPlugin.__new__(CompanionReviewerPlugin)
-    plugin.ctx = _Ctx()
+    plugin.ctx = _Ctx(current_lanlan=lanlan)
     plugin.store = store
     plugin.logger = _Logger()
     plugin.config = config
@@ -298,9 +303,11 @@ async def test_scope_filter_isolation() -> None:
 async def test_list_requires_scope_fields() -> None:
     """查询三字段必填：缺任一返回 Err，不再静默返空结果；传域后只返同主体记录。"""
     private = {"record_id": "u", "anchor_id": "x", "record_kind": "gap",
-               "subject_kind": "private", "subject_id": "u1", "scope": "private"}
+               "subject_kind": "private", "subject_id": "u1", "scope": "private",
+               "lanlan_name": "lanlan_A"}
     group = {"record_id": "g", "anchor_id": "x", "record_kind": "gap",
-             "subject_kind": "group", "subject_id": "g1", "scope": "group"}
+             "subject_kind": "group", "subject_id": "g1", "scope": "group",
+             "lanlan_name": "lanlan_A"}
     store = _Store({"rec:gap:u": private, "rec:gap:g": group})
     plugin = _plugin(store)
 
@@ -322,9 +329,11 @@ async def test_list_requires_scope_fields() -> None:
 async def test_list_skips_legacy_key_without_type_segment() -> None:
     """列举只扫三个类型段前缀；无类型段的旧 key（rec:<rid>）不再被公共前缀兜底命中。"""
     gap = {"record_id": "u", "anchor_id": "x", "record_kind": "gap",
-           "subject_kind": "private", "subject_id": "u1", "scope": "private"}
+           "subject_kind": "private", "subject_id": "u1", "scope": "private",
+           "lanlan_name": "lanlan_A"}
     legacy = {"record_id": "legacy", "anchor_id": "x", "record_kind": "gap",
-              "subject_kind": "private", "subject_id": "u1", "scope": "private"}
+              "subject_kind": "private", "subject_id": "u1", "scope": "private",
+              "lanlan_name": "lanlan_A"}
     store = _Store({"rec:gap:u": gap, "rec:legacy": legacy})
     plugin = _plugin(store)
 
@@ -371,6 +380,84 @@ async def test_purge_anchor_scoped() -> None:
 
     group_left = await plugin.list_records(**GROUP)
     assert group_left.value["count"] == 1
+
+
+@pytest.mark.plugin_unit
+async def test_list_records_isolated_by_lanlan() -> None:
+    """角色 A 的记录不进入角色 B 的隔离视图。"""
+    store = _Store()
+    plugin_a = _plugin(store, lanlan="lanlan_A")
+    plugin_b = _plugin(store, lanlan="lanlan_B")
+
+    await plugin_a.record_trace(anchor_kind="fact", anchor_id="a1", summary="A 的轨迹", **PRIVATE)
+    await plugin_a.record_gap(anchor_kind="fact", anchor_id="a1", note="A 的缺口", **PRIVATE)
+
+    seen_by_b = await plugin_b.list_records(**PRIVATE)
+    assert seen_by_b.is_ok()
+    assert seen_by_b.value["count"] == 0
+
+    seen_by_a = await plugin_a.list_records(**PRIVATE)
+    assert seen_by_a.value["count"] == 2
+
+
+@pytest.mark.plugin_unit
+async def test_delete_purge_rejects_other_lanlan() -> None:
+    """角色 B 删 / 清角色 A 的记录被拒绝，A 的记录保留。"""
+    store = _Store()
+    plugin_a = _plugin(store, lanlan="lanlan_A")
+    plugin_b = _plugin(store, lanlan="lanlan_B")
+
+    saved = await plugin_a.record_gap(anchor_kind="fact", anchor_id="a1", note="A 的缺口", **PRIVATE)
+    rid = saved.value["record_id"]
+
+    wrong_delete = await plugin_b.delete_record(rid, **PRIVATE)
+    assert wrong_delete.is_err()
+    assert "未找到记录" in str(wrong_delete.error)
+
+    wrong_purge = await plugin_b.purge_anchor(anchor_kind="fact", anchor_id="a1", **PRIVATE)
+    assert wrong_purge.is_ok()
+    assert wrong_purge.value["purged"] == 0
+
+    # A 的记录仍在，且只有 A 能看到。
+    left = await plugin_a.list_records(**PRIVATE)
+    assert left.value["count"] == 1
+
+
+@pytest.mark.plugin_unit
+async def test_legacy_record_not_visible_in_isolation_view() -> None:
+    """缺 lanlan_name 的 legacy 记录不归任何角色，不进入隔离视图。"""
+    legacy = {
+        "record_id": "legacy", "anchor_kind": "fact", "anchor_id": "a1",
+        "record_kind": "gap", "subject_kind": "private", "subject_id": "u1",
+        "scope": "private", "remember_gap": {"note": "旧数据"},
+    }
+    store = _Store({"rec:gap:legacy": legacy})
+    plugin = _plugin(store)
+
+    listing = await plugin.list_records(**PRIVATE)
+    assert listing.is_ok()
+    assert listing.value["count"] == 0
+
+
+@pytest.mark.plugin_unit
+async def test_missing_lanlan_falls_into_unknown_bucket() -> None:
+    """取不到角色名时记录归显式 unknown 桶，具名角色视图看不到它。"""
+    store = _Store()
+    unknown_plugin = _plugin(store, lanlan=None)
+    named_plugin = _plugin(store, lanlan="lanlan_A")
+
+    saved = await unknown_plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1", summary="无角色上下文", **PRIVATE,
+    )
+    assert saved.is_ok()
+
+    full = await unknown_plugin.list_records(**PRIVATE, full=True)
+    assert full.value["count"] == 1
+    assert full.value["records"][0]["lanlan_name"] == UNKNOWN_LANLAN
+
+    # 具名角色看不到 unknown 桶记录。
+    named_view = await named_plugin.list_records(**PRIVATE)
+    assert named_view.value["count"] == 0
 
 
 @pytest.mark.plugin_unit
@@ -604,6 +691,7 @@ async def test_snapshot_old_delete_failure_keeps_records() -> None:
         "record_id": "old", "anchor_kind": "fact", "anchor_id": "a1",
         "record_kind": "snapshot",
         "subject_kind": "private", "subject_id": "u1", "scope": "private",
+        "lanlan_name": "lanlan_A",
         "process_trace": None, "remember_gap": None,
         "stage_snapshot": {"stage": "novice", "summary": "旧快照", "anchors": [], "ttl_until": None},
         "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
@@ -631,6 +719,7 @@ async def test_prune_skips_bad_ttl() -> None:
         "record_id": "bad", "anchor_kind": "fact", "anchor_id": "bad",
         "record_kind": "gap",
         "subject_kind": "private", "subject_id": "u1", "scope": "private",
+        "lanlan_name": "lanlan_A",
         "process_trace": None, "stage_snapshot": None,
         "remember_gap": {"gap_flag": True, "note": "坏 TTL", "detected_at": "",
                          "ttl_until": "not-a-time"},

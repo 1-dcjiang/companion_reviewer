@@ -72,6 +72,10 @@ MAX_SCOPE_LEN = 120
 MAX_EMOTION_LEN = 40
 MAX_ANCHOR_REF_LEN = 120
 MAX_STEP_KEY_LEN = 80
+# 角色名隔离键长度上限；角色名由宿主入口上下文注入，不靠模型自报。
+MAX_LANLAN_LEN = 120
+# 取不到当前角色名时归到的显式 unknown 桶；该桶记录不进入任何角色隔离视图。
+UNKNOWN_LANLAN = "__unknown__"
 
 # ── B. 只读审校层常量 ──────────────────────────────────────────────────────
 
@@ -353,6 +357,21 @@ class CompanionReviewerPlugin(NekoPluginBase):
             out[field] = value.strip()
         return out, None
 
+    def _current_lanlan(self) -> str:
+        """取当前入口角色名；取不到归显式 unknown 桶。
+
+        角色名由宿主在入口执行 scope 内注入（``current_lanlan``），不读模型入参，
+        避免两个角色都自填 "user" 而串记录。定时器回调不在入口 scope 内，
+        此时角色名为空，记录落到 unknown 桶。
+        """
+        host_ctx = getattr(self, "_host_ctx", None) or self.ctx
+        raw = getattr(host_ctx, "current_lanlan", None)
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if raw:
+                return raw[:MAX_LANLAN_LEN]
+        return UNKNOWN_LANLAN
+
     @classmethod
     def _clip_step_value(cls, value: Any, depth: int = 0) -> Any:
         """递归裁剪步骤内字符串，并限制嵌套深度。
@@ -609,6 +628,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "subject_kind": scope_fields["subject_kind"],
             "subject_id": scope_fields["subject_id"],
             "scope": scope_fields["scope"],
+            "lanlan_name": self._current_lanlan(),
             "process_trace": trace,
             "remember_gap": None,
             "stage_snapshot": None,
@@ -684,6 +704,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "subject_kind": scope_fields["subject_kind"],
             "subject_id": scope_fields["subject_id"],
             "scope": scope_fields["scope"],
+            "lanlan_name": self._current_lanlan(),
             "process_trace": None,
             "remember_gap": gap,
             "stage_snapshot": None,
@@ -769,6 +790,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "subject_kind": scope_fields["subject_kind"],
             "subject_id": scope_fields["subject_id"],
             "scope": scope_fields["scope"],
+            "lanlan_name": self._current_lanlan(),
             "process_trace": None,
             "remember_gap": None,
             "stage_snapshot": snapshot,
@@ -797,6 +819,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                         and old.get("subject_kind") == record["subject_kind"]
                         and old.get("subject_id") == record["subject_id"]
                         and old.get("scope") == record["scope"]
+                        and old.get("lanlan_name") == record["lanlan_name"]
                         and (old.get("stage_snapshot") or {}).get("stage") == stage
                         and old.get("record_id") != record["record_id"]
                     ):
@@ -876,12 +899,17 @@ class CompanionReviewerPlugin(NekoPluginBase):
             return Err(SdkError(str(exc)))
 
         filtered: List[Dict[str, Any]] = []
+        current_lanlan = self._current_lanlan()
         for _, record in existing:
             if anchor_id and record.get("anchor_id") != anchor_id:
                 continue
             if anchor_kind and record.get("anchor_kind") != anchor_kind:
                 continue
             if record_kind and record.get("record_kind") != record_kind:
+                continue
+            # 角色隔离：只看当前角色名下记录；缺 lanlan_name 的 legacy 记录
+            # 不归任何角色，不进入隔离视图。
+            if record.get("lanlan_name") != current_lanlan:
                 continue
             # 三字段严格等值：查询与写入 / 删除 / 清理口径一致，
             # 杜绝只传 scope 跨主体（private 跨用户、group 跨群）返回。
@@ -953,8 +981,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
                     record.get("subject_kind") == scope_fields["subject_kind"]
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
+                    and record.get("lanlan_name") == self._current_lanlan()
                 ):
-                    # 作用域不符与记录不存在返回同一文案，避免被用来探测其他主体 id 是否存在。
+                    # 作用域 / 角色不符与记录不存在返回同一文案，避免被用来探测其他主体 id 是否存在。
                     return Err(SdkError("未找到记录"))
                 deleted = await self.store.delete(record_key)
                 if isinstance(deleted, Err):
@@ -1001,6 +1030,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 # 读取失败的坏记录进 failed，随 skipped 透传：隐私清理入口
                 # 不能把读不到的记录既不删也不报。
                 existing, failed = await self._iter_records()
+                current_lanlan = self._current_lanlan()
                 targets = [
                     (key, record) for key, record in existing
                     if record.get("anchor_kind") == anchor_kind.strip()
@@ -1008,6 +1038,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                     and record.get("subject_kind") == scope_fields["subject_kind"]
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
+                    and record.get("lanlan_name") == current_lanlan
                 ]
                 purged = 0
                 skipped = len(failed)
@@ -1030,6 +1061,10 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
         每条记录独立存储键，prune 只删过期条目，与写入天然不冲突，因此不持有
         入口读改写锁（避免定时器线程与主循环跨事件循环竞争同一把锁）。
+
+        prune 是后台定时器，不在入口角色 scope 内、没有当前角色可绑，按记录
+        自身 ``lanlan_name`` 归属做全局过期回收，只回计数、不返回记录内容；
+        角色间的可见 / 可删隔离由 list_records / delete_record / purge_anchor 保证。
         """
         try:
             existing, _ = await self._iter_records()
