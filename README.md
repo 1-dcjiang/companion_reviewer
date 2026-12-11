@@ -71,8 +71,8 @@ companion_reviewer/
 | `record_gap` | 登记复述缺口（含糊 / 跳步 / 未表态），只记位置与哪一步含糊，**不粘贴对话原话**；可选 TTL。 |
 | `record_snapshot` | 登记新手态 / 成熟态快照；同锚点 + 同作用域 + 同阶段只留最新。 |
 | `list_records` | 按锚点 / 类型 / 阶段筛选；作用域三字段必填、等值过滤；带分页与摘要投影；坏记录计数在 `skipped` 透传。 |
-| `delete_record` | 按 record_id 删除单条侧车记录；需核对作用域，跨域拒绝；未找到 / 存储故障 / 跨域三类错误分别返回；读取失败的坏记录随 `skipped` 透出。 |
-| `purge_anchor` | 清空某锚点（anchor_kind + anchor_id + 作用域）名下侧车记录；读失败的坏记录计入 `skipped` 透传，既不静默删除也不丢弃不报。 |
+| `delete_record` | 按 record_id 删除单条侧车记录；需核对作用域，跨域拒绝；未找到 / 存储故障 / 跨域三类错误分别返回；读取失败的坏记录随 `skipped` 透出。**`metadata={"agent_hidden": True}`**：对 Agent（喵能力、使魔）隐藏，面板与其他插件仍可调。 |
+| `purge_anchor` | 清空某锚点（anchor_kind + anchor_id + 作用域）名下侧车记录；读失败的坏记录计入 `skipped` 透传，既不静默删除也不丢弃不报。**`metadata={"agent_hidden": True}`**：对 Agent 隐藏，面板与其他插件仍可调。 |
 
 定时任务：`prune_expired`（默认 3600s）清理到 TTL 的 trace / gap / snapshot；
 `retained=True`（里程碑 / 长期保留）的记录即使带过期 TTL 也不删；单条坏记录隔离，
@@ -293,7 +293,6 @@ review_result:
 | 轮次真实编号 | 记录无本体序号，本地自造序号会冒充真实轮次，误导本体；`turn` 恒为 `null`，定位靠返回列表位置 | SDK 对话记录携带真实轮次序号后，再回填 `turn` |
 | 旧数据一次性迁移 | 本插件从未写过旧单 key 格式、当前无存量历史数据，兼容承诺无实际对象；代码也不解析旧 key 结构 | 确需接入存量旧数据时，先人工核对旧结构，再补一次性迁移脚本 |
 | 权限异常类型转换 | SDK 已有 `PermissionDeniedError` / `CAPABILITY_UNAVAILABLE`；插件不自行判权，运行时拦截归宿主闸门，只把传输 / 能力失败归一为结构化 `Err` | 宿主闸门对消息面 `conversations.*`、memory 读取补齐拒绝审计后，再细化错误码与降级提示 |
-| 破坏性入口面板专属 | 当前 SDK 入口装饰器无 `agent_auto` / 面板专属类别（`EntryKind` 仅 service/action/hook/custom/lifecycle/consumer/timer/chat_command），`delete_record` / `purge_anchor` 仍是模型可调的共用入口；作用域隔离为软约束，只能防漏填 / 填错，防不了故意填他人主体 | 宿主提供面板专属 / 人工确认入口标记后，再把删除、清理入口改为非模型直调 |
 | 总线返回顺序联调 | 缺时间戳记录的排序方向依赖总线实际返回顺序（新到旧还是旧到新），本地旧 SDK 无法联调；当前按时间戳正序、缺时间戳排末尾 | 宿主联调确认总线顺序后，再决定缺时间戳记录是保原序还是排末尾 |
 
 ### 已知取舍与未宿主验证项
@@ -320,7 +319,7 @@ review_result:
 ## 八、验证状态
 
 - 入口 `__init__.py` 已通过 `python -m py_compile` 语法检查；仓库 `.venv` 内
-  共 **73** 个确定性单元测试全部通过：护栏 40 个（作用域三字段必填与隔离、并发写
+  共 **74** 个确定性单元测试全部通过：护栏 40 个（作用域三字段必填与隔离、并发写
   不丢、并发同阶段快照收敛、读失败不清空、跨域删除拒绝、TTL 解析、完整字段返回、
   锚点校验、summary 与 anchors 元素校验、字段长度裁剪、emotion 归一、retained
   标记与里程碑豁免、过期清理、不可序列化内容拒绝、写入缺域拒绝、跨域快照互不覆盖、
@@ -337,8 +336,9 @@ review_result:
   按时间戳排序与缺时间戳排末尾；persona 自读 7 条：投影单元、对话审校自读全基线
   命中、空 persona 返 Err、缺角色名返 Err、读取失败返 Err、recent 无卡自读、
   显式传入卡片优先不调 memory），
-  另 3 个清单冒烟测试（清单 id / entry、`conversations:read` 权限声明与 reason、
-  `memory:read` 权限声明与 reason）；按宿主 CI 的 ruff 配置检查通过。
+  另 4 个清单冒烟测试（清单 id / entry、`conversations:read` 权限声明与 reason、
+  `memory:read` 权限声明与 reason、删除 / 清理入口 `agent_hidden=True` 可见性断言，
+  其余入口默认对 Agent 可见）；按宿主 CI 的 ruff 配置检查通过。
 - 本体实例化联调已跑通：用真实 `PluginContext` + 真实 SDK 基类实例化插件，
   `on_startup` Ok、`record_trace` 写入真实 PluginStore、`list_records` 读回一致、
   `review_dialogue` 输出 14 条 findings、`review_recent` 经总线取到记录；

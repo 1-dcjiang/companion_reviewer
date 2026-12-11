@@ -918,6 +918,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "required": ["record_id", "subject_kind", "subject_id", "scope"],
         },
         llm_result_fields=["deleted"],
+        metadata={"agent_hidden": True},
     )
     async def delete_record(
         self,
@@ -978,6 +979,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "required": ["anchor_kind", "anchor_id", "subject_kind", "subject_id", "scope"],
         },
         llm_result_fields=["purged"],
+        metadata={"agent_hidden": True},
     )
     async def purge_anchor(
         self,
