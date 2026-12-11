@@ -19,6 +19,7 @@ _SPEC = importlib.util.spec_from_file_location("companion_reviewer", _HERE / "__
 _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
 CompanionReviewerPlugin = _MOD.CompanionReviewerPlugin
+REVIEW_RULES = _MOD.REVIEW_RULES
 
 PRIVATE = dict(subject_kind="private", subject_id="u1", scope="private")
 GROUP = dict(subject_kind="group", subject_id="g1", scope="group")
@@ -207,7 +208,7 @@ async def test_invalid_ttl_returns_err() -> None:
 @pytest.mark.plugin_unit
 async def test_read_failure_does_not_wipe_data() -> None:
     """列举失败返回 Err，且预置历史记录不被清空或覆盖。"""
-    pre = {"rec:old": {"record_id": "old", "anchor_id": "x", "record_kind": "gap", "scope": "private"}}
+    pre = {"rec:gap:old": {"record_id": "old", "anchor_id": "x", "record_kind": "gap", "scope": "private"}}
     failing = _FailingKeysStore(pre)
     plugin = _plugin(failing)
 
@@ -223,14 +224,14 @@ async def test_read_failure_does_not_wipe_data() -> None:
 async def test_get_failure_skipped_not_wiped() -> None:
     """keys 成功但 get 失败：坏记录被跳过，不崩、不清空其余数据。"""
     good = {"record_id": "good", "anchor_id": "x", "record_kind": "gap", "scope": "private"}
-    store = _FailingGetStore({"rec:good": good})
+    store = _FailingGetStore({"rec:gap:good": good})
     plugin = _plugin(store)
 
     listing = await plugin.list_records(**PRIVATE)
     assert listing.is_ok()
     # get 失败的记录拿不到，未被回写清空。
     assert listing.value["count"] == 0
-    assert store.data["rec:good"] == good
+    assert store.data["rec:gap:good"] == good
 
 
 @pytest.mark.plugin_unit
@@ -300,7 +301,7 @@ async def test_list_requires_scope_fields() -> None:
                "subject_kind": "private", "subject_id": "u1", "scope": "private"}
     group = {"record_id": "g", "anchor_id": "x", "record_kind": "gap",
              "subject_kind": "group", "subject_id": "g1", "scope": "group"}
-    store = _Store({"rec:u": private, "rec:g": group})
+    store = _Store({"rec:gap:u": private, "rec:gap:g": group})
     plugin = _plugin(store)
 
     # 不传三字段：直接拒绝，不返回 count: 0 的空结果误导模型。
@@ -315,6 +316,22 @@ async def test_list_requires_scope_fields() -> None:
     group_list = await plugin.list_records(**GROUP)
     assert group_list.value["count"] == 1
     assert group_list.value["records"][0]["record_id"] == "g"
+
+
+@pytest.mark.plugin_unit
+async def test_list_skips_legacy_key_without_type_segment() -> None:
+    """列举只扫三个类型段前缀；无类型段的旧 key（rec:<rid>）不再被公共前缀兜底命中。"""
+    gap = {"record_id": "u", "anchor_id": "x", "record_kind": "gap",
+           "subject_kind": "private", "subject_id": "u1", "scope": "private"}
+    legacy = {"record_id": "legacy", "anchor_id": "x", "record_kind": "gap",
+              "subject_kind": "private", "subject_id": "u1", "scope": "private"}
+    store = _Store({"rec:gap:u": gap, "rec:legacy": legacy})
+    plugin = _plugin(store)
+
+    listed = await plugin.list_records(**PRIVATE)
+    assert listed.is_ok()
+    assert listed.value["count"] == 1
+    assert listed.value["records"][0]["record_id"] == "u"
 
 
 @pytest.mark.plugin_unit
@@ -591,7 +608,7 @@ async def test_snapshot_old_delete_failure_keeps_records() -> None:
         "stage_snapshot": {"stage": "novice", "summary": "旧快照", "anchors": [], "ttl_until": None},
         "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
     }
-    store = _FailingDeleteStore({"rec:old": old})
+    store = _FailingDeleteStore({"rec:snapshot:old": old})
     plugin = _plugin(store)
 
     saved = await plugin.record_snapshot(
@@ -628,7 +645,7 @@ async def test_prune_skips_bad_ttl() -> None:
                           "ttl_until": "2000-01-01T00:00:00", "retained": False},
         "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
     }
-    store = _Store({"rec:bad": bad_gap, "rec:exp": expired_trace})
+    store = _Store({"rec:gap:bad": bad_gap, "rec:trace:exp": expired_trace})
     plugin = _plugin(store)
 
     pruned = await plugin.prune_expired()
@@ -679,6 +696,14 @@ async def test_review_returns_rule_skeleton() -> None:
     rules = [f["rule"] for f in body["findings"]]
     assert rules == [f"R{i}" for i in range(1, 15)]
     assert all(f["status"] is None for f in body["findings"])
+    # 骨架须透出规则元数据（标题 / 依据 / 检查点 / 信号 / 提示），调用方只看规则号
+    # 也能知道该规则查什么；元数据与规则表逐字一致。
+    meta_fields = ("title", "basis", "checkpoint", "signals", "hint")
+    for finding in body["findings"]:
+        meta = REVIEW_RULES[finding["rule"]]
+        for field in meta_fields:
+            assert finding[field] == meta[field]
+        assert finding["group"] == meta["group"]
     assert body["baseline_gaps"] == []
     assert "仅供本体参考" in body["disclaimer"]
 
@@ -704,6 +729,13 @@ async def test_review_valid_findings_get_group() -> None:
     assert by_rule["R3"]["group"] == "guard"
     assert by_rule["R9"]["status"] == "pass"
     assert by_rule["R3"]["status"] == "drift"
+    # 合法结论同样带出规则元数据，不只有规则号与分组。
+    for rid in ("R9", "R3"):
+        meta = REVIEW_RULES[rid]
+        assert by_rule[rid]["title"] == meta["title"]
+        assert by_rule[rid]["checkpoint"] == meta["checkpoint"]
+        assert by_rule[rid]["signals"] == meta["signals"]
+        assert by_rule[rid]["hint"] == meta["hint"]
     # 未回填的规则仍在骨架里，status 留空。
     assert by_rule["R1"]["status"] is None
 
@@ -1168,4 +1200,131 @@ def test_shutdown_returns_ok() -> None:
 
     assert result.is_ok()
     assert result.value["status"] == "shutdown"
+
+
+# ── A2662 复查回归 ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.plugin_unit
+async def test_review_non_hashable_rule_rejected_to_issue() -> None:
+    """rule 传 list / dict（不可哈希）时记入 issues，不抛 TypeError 整轮失败。"""
+    plugin = _review_plugin()
+    findings = [
+        {"rule": ["R3"], "status": "pass", "evidence": "x", "note": "y"},
+        {"rule": {"rule": "R3"}, "status": "pass", "evidence": "x", "note": "y"},
+    ]
+
+    result = await plugin.review_dialogue(
+        character_card=CARD_FULL, recent_dialogue=DIALOGUE, findings=findings,
+    )
+
+    assert result.is_ok()
+    reasons = [i["reason"] for i in result.value["issues"]]
+    assert len(reasons) == 2
+    assert all("rule 必须是 R1–R14 字符串" in reason for reason in reasons)
+
+
+@pytest.mark.plugin_unit
+async def test_snapshot_prune_scan_failure_keeps_new_record() -> None:
+    """删旧列举失败时新快照已落盘且启动删旧不影响返回 Ok。"""
+    store = _FailingKeysStore()
+    plugin = _plugin(store)
+
+    result = await plugin.record_snapshot(
+        anchor_kind="fact", anchor_id="a1", stage="novice", summary="新快照", **PRIVATE,
+    )
+
+    assert result.is_ok()
+    assert any(k.startswith("rec:snapshot:") for k in store.data)
+
+
+@pytest.mark.plugin_unit
+async def test_review_turn_non_number_normalized_to_none() -> None:
+    """turn 非数字（嵌套对象等）一律置 None，不原样回显撑大返回。"""
+    plugin = _review_plugin()
+    dialogue = [{"role": "user", "turn": {"nested": 1}, "content": "hi"}]
+
+    result = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=dialogue)
+
+    assert result.is_ok()
+    assert result.value["dialogue"][0]["turn"] is None
+
+
+@pytest.mark.plugin_unit
+async def test_review_summary_pending_rules_marked_unjudged() -> None:
+    """未回填规则在 summary 记为“未判断”，不与已判断混为“全部通过”。"""
+    plugin = _review_plugin()
+
+    empty = await plugin.review_dialogue(character_card=CARD_FULL, recent_dialogue=DIALOGUE)
+    assert "未判断 14 条" in empty.value["summary"]
+
+    findings = [{"rule": "R9", "status": "pass", "evidence": "我在呢", "note": "站在一边"}]
+    partial = await plugin.review_dialogue(
+        character_card=CARD_FULL, recent_dialogue=DIALOGUE, findings=findings,
+    )
+    assert "未判断 13 条" in partial.value["summary"]
+
+
+@pytest.mark.plugin_unit
+async def test_store_enabled_string_false_treated_off() -> None:
+    """配置里 enabled 为字符串 "false" / "0" 须解析为关闭，不能被当真值。"""
+    for raw in ("false", "0"):
+        cfg = _FakeConfig({"plugin": {"store": {"enabled": raw}}})
+        plugin = _plugin(_Store(enabled=True), config=cfg)
+        assert await plugin._explicit_store_enabled() is False
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_empty_bus_adds_issue() -> None:
+    """总线返空记录时在 issues 注明，不静默返回空对话。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_ok()
+    assert result.value["dialogue"] == []
+    assert any("无对话记录" in i["reason"] for i in result.value["issues"])
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_all_filtered_adds_issue() -> None:
+    """记录全被角色 / 标签 / 空文本过滤后，在 issues 注明无可审校轮次。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([
+        _FakeConversation("unknown", "忽略我"),
+    ]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_ok()
+    assert result.value["dialogue"] == []
+    assert any("无可审校轮次" in i["reason"] for i in result.value["issues"])
+
+
+@pytest.mark.plugin_unit
+async def test_startup_explicit_disable_skips_scan_on_keys_failure() -> None:
+    """显式关闭 store 时跳过列举扫描；即使 keys 失败也不返启动 Err。"""
+    store = _FailingKeysStore(enabled=False)
+    cfg = _FakeConfig({"plugin": {"store": {"enabled": False}}})
+    plugin = _plugin(store, config=cfg)
+
+    result = await plugin.on_startup()
+
+    assert result.is_ok()
+    assert result.value["records"] == 0
+
+
+@pytest.mark.plugin_unit
+async def test_delete_wrong_scope_reports_not_found() -> None:
+    """作用域不符与记录不存在返回同一“未找到记录”，避免探测其他主体 id。"""
+    store = _Store()
+    plugin = _plugin(store)
+    saved = await plugin.record_gap(anchor_kind="fact", anchor_id="a1", note="缺口", **PRIVATE)
+    rid = saved.value["record_id"]
+
+    wrong = await plugin.delete_record(rid, **GROUP)
+
+    assert wrong.is_err()
+    assert "未找到记录" in str(wrong.error)
 

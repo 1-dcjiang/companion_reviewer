@@ -51,8 +51,9 @@ from plugin.sdk.plugin import (
 # ── A. 护栏侧车记录常量 ──────────────────────────────────────────────────────
 
 RECORD_PREFIX = "rec:"
-# 新格式按类型段拆分的前缀；旧版 ``rec:<rid>`` 无类型段，仍用 ``rec:`` 兜底命中。
-RECORD_PREFIXES: Tuple[str, ...] = ("rec:trace:", "rec:gap:", "rec:snapshot:", RECORD_PREFIX)
+# 本插件只写三类型段 key（rec:trace: / rec:gap: / rec:snapshot:）；列举按类型段
+# 前缀各扫一次，不存在无类型段旧 key，不做公共前缀兜底。
+RECORD_PREFIXES: Tuple[str, ...] = ("rec:trace:", "rec:gap:", "rec:snapshot:")
 
 # 本插件自己的记录类型；阶段是插件概念，不与本体 tier 取值混用。
 RECORD_KINDS = ("trace", "gap", "snapshot")
@@ -426,8 +427,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
         返回 ``(records, failed_keys)``：列举失败抛 SdkError，由入口转成 Err；
         单条坏记录跳过、不回写，其 key 进 ``failed_keys`` 供调用方统计跳过量。
 
-        下位替代：存储接口只接单前缀、无多前缀 / 正则；新格式按类型段分三个前缀
-        各扫一次，再用 ``rec:`` 兜底旧版无类型段的 ``rec:<rid>``，合并去重。
+        存储接口只接单前缀、无多前缀 / 正则；按类型段分三个前缀各扫一次，合并
+        去重。本插件只写三类型段 key，无旧版无类型段存量，不做公共前缀兜底。
         """
         seen: set[str] = set()
         keys: List[str] = []
@@ -476,8 +477,12 @@ class CompanionReviewerPlugin(NekoPluginBase):
         # 时兜底启用，避免启动显示 0 条、写入却报错。审校模块不依赖该存储。
         explicit = await self._explicit_store_enabled()
         if explicit is False:
+            # 显式关闭 store：不强制开启，也不再列举扫描（审校入口不依赖该存储），
+            # 避免关闭状态下列举失败被误报为启动错误。
             self.logger.warning("CompanionReviewer store disabled by explicit config")
-        elif not self.store.enabled:
+            self.store.enabled = False
+            return Ok({"status": "running", "records": 0})
+        if not self.store.enabled:
             self.store.enabled = True
             self.logger.info("CompanionReviewer store force-enabled at startup")
         try:
@@ -495,7 +500,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
         plugin_cfg = cfg.get("plugin")
         store_cfg = plugin_cfg.get("store") if isinstance(plugin_cfg, dict) else None
         if isinstance(store_cfg, dict) and "enabled" in store_cfg:
-            return bool(store_cfg["enabled"])
+            # 复用布尔解析：字符串 "false" / "0" 不能被当真值，避免显式关闭被忽略。
+            return CompanionReviewerPlugin._check_bool(store_cfg["enabled"])
         return None
 
     async def _explicit_store_enabled(self) -> Optional[bool]:
@@ -769,9 +775,13 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 # 先写新快照，成功后再删同锚点 + 同作用域 + 同阶段的旧快照；
                 # 避免先删后写在中间失败时连旧快照一起丢。
                 await self._set_record(record)
-                # 全前缀扫描（兼容新旧 key 结构），内存按类型 / 作用域 / 阶段去重。
-                # 读失败的坏记录不参与删旧匹配，记 debug 留待下次合并。
-                existing, failed = await self._iter_records()
+                # 删旧列举失败不影响已落盘的新快照：扫描异常只记日志，仍返回 Ok；
+                # 残留旧快照下次同阶段写入时再合并。读失败的坏记录不参与删旧匹配。
+                try:
+                    existing, failed = await self._iter_records()
+                except SdkError as scan_exc:
+                    self.logger.warning("快照删旧列举失败，新快照已保留: {}", scan_exc)
+                    existing, failed = [], []
                 if failed:
                     self.logger.debug("快照删旧跳过 {} 条读取失败记录", len(failed))
                 for old_key, old in existing:
@@ -855,8 +865,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
         try:
             async with self._rw_lock:
-                # 全前缀扫描：兼容旧版无类型段的 rec:<rid>；类型 / 作用域 / 阶段
-                # 过滤在内存完成。旧结构数据完成一次性迁移后再考虑按前缀缩扫。
+                # 按类型前缀列举三类型段 key；类型 / 作用域 / 阶段过滤在内存完成。
                 existing, failed = await self._iter_records()
         except SdkError as exc:
             return Err(SdkError(str(exc)))
@@ -921,7 +930,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         rid = record_id.strip()
         try:
             async with self._rw_lock:
-                # 按 record_id 在侧车记录里定位（兼容新旧 key 结构）；列举失败
+                # 按 record_id 在侧车记录里定位；列举失败
                 # 属于存储故障，单条缺失才报“未找到”，二者不再混为一谈。
                 # 读取失败的坏记录进 failed，随 skipped 透传，不再被静默吞掉。
                 existing, failed = await self._iter_records()
@@ -939,7 +948,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
                 ):
-                    return Err(SdkError("记录作用域不匹配，拒绝跨作用域删除"))
+                    # 作用域不符与记录不存在返回同一文案，避免被用来探测其他主体 id 是否存在。
+                    return Err(SdkError("未找到记录"))
                 deleted = await self.store.delete(record_key)
                 if isinstance(deleted, Err):
                     return Err(SdkError(f"删除失败: {deleted.error}"))
@@ -1118,12 +1128,33 @@ class CompanionReviewerPlugin(NekoPluginBase):
             content = turn.get("content")
             if not isinstance(content, str) or not content.strip():
                 continue
+            raw_turn = turn.get("turn")
+            # 轮次序号只接受整数 / 浮点（排除 bool）；其余类型一律置 None，
+            # 避免大嵌套对象原样回显撑大返回内容。
+            turn_no: Optional[float] = None
+            if isinstance(raw_turn, (int, float)) and not isinstance(raw_turn, bool):
+                turn_no = raw_turn
             turns.append({
                 "role": role,
-                "turn": turn.get("turn"),
+                "turn": turn_no,
                 "content": content.strip()[:REVIEW_MAX_TEXT],
             })
         return turns, None
+
+    @staticmethod
+    def _rule_view(rid: str) -> Dict[str, Any]:
+        """规则骨架视图：把规则元数据（标题 / 依据 / 检查点 / 信号 / 提示）一并透出，
+        让调用方只看到规则号也能知道该规则查什么；语义结论仍由本体给出。"""
+        meta = REVIEW_RULES[rid]
+        return {
+            "rule": rid,
+            "group": meta["group"],
+            "title": meta["title"],
+            "basis": meta["basis"],
+            "checkpoint": meta["checkpoint"],
+            "signals": meta["signals"],
+            "hint": meta["hint"],
+        }
 
     def _review_findings(
         self, findings: Any
@@ -1138,11 +1169,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
         seen: set[str] = set()
         if findings is None or findings == []:
             # 未回填（含空数组）：返回全规则骨架，status 留空待本体判断。
-            for rid, meta in REVIEW_RULES.items():
-                valid.append({
-                    "rule": rid, "group": meta["group"], "status": None,
-                    "evidence": "", "note": "",
-                })
+            for rid in REVIEW_RULES:
+                valid.append(self._rule_view(rid) | {"status": None, "evidence": "", "note": ""})
             return valid, issues
 
         if not isinstance(findings, list):
@@ -1156,6 +1184,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 issues.append({"index": idx, "reason": "finding 必须是对象"})
                 continue
             rid = finding.get("rule")
+            if not isinstance(rid, str):
+                issues.append({"index": idx, "reason": "rule 必须是 R1–R14 字符串"})
+                continue
             if rid not in REVIEW_RULES:
                 issues.append({"index": idx, "reason": f"未知规则 {rid!r}"})
                 continue
@@ -1175,8 +1206,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 issues.append({"index": idx, "reason": "note 必须给出给本体的参考提示"})
                 continue
             valid.append({
-                "rule": rid,
-                "group": REVIEW_RULES[rid]["group"],
+                **self._rule_view(rid),
                 "status": status,
                 "evidence": evidence.strip()[:REVIEW_MAX_TEXT],
                 "note": note.strip()[:REVIEW_MAX_TEXT],
@@ -1184,12 +1214,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
             seen.add(rid)
 
         covered = {item["rule"] for item in valid}
-        for rid, meta in REVIEW_RULES.items():
+        for rid in REVIEW_RULES:
             if rid not in covered:
-                valid.append({
-                    "rule": rid, "group": meta["group"], "status": None,
-                    "evidence": "", "note": "",
-                })
+                valid.append(self._rule_view(rid) | {"status": None, "evidence": "", "note": ""})
         return valid, issues
 
     @staticmethod
@@ -1198,10 +1225,17 @@ class CompanionReviewerPlugin(NekoPluginBase):
     ) -> str:
         caution = sum(1 for f in findings if f["status"] == "caution")
         drift = sum(1 for f in findings if f["status"] == "drift")
+        pending = sum(1 for f in findings if f["status"] is None)
         parts: List[str] = []
         if isinstance(focus, str) and focus.strip():
             parts.append(f"聚焦：{focus.strip()[:REVIEW_MAX_TEXT]}")
-        parts.append(f"共检查 {len(findings)} 条规则；存疑 {caution}、偏移 {drift}。")
+        if pending:
+            parts.append(
+                f"已判断 {len(findings) - pending} 条规则；存疑 {caution}、偏移 {drift}；"
+                f"未判断 {pending} 条（待本体回填）。"
+            )
+        else:
+            parts.append(f"已判断 {len(findings)} 条规则；存疑 {caution}、偏移 {drift}。")
         if gaps:
             parts.append(f"角色卡缺基线项：{', '.join(gaps)}（未代填，影响对应规则判断）。")
         return " ".join(parts)
@@ -1250,7 +1284,19 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "properties": {
                 "character_card": {"type": "object", "description": "本体角色卡：性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹。"},
                 "recent_dialogue": {"type": "array", "items": {"type": "object"}, "description": "最近若干轮：{ role: user|character, turn: n, content }；仅本轮内存使用，不落盘。"},
-                "findings": {"type": "array", "items": {"type": "object"}, "description": "可选：本体已判断的逐条结论 { rule, status, evidence, note }；不传则返回规则骨架。"},
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "rule": {"type": "string", "enum": list(REVIEW_RULES.keys())},
+                            "status": {"type": "string", "enum": list(REVIEW_STATUS)},
+                            "evidence": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                    },
+                    "description": "可选：本体已判断的逐条结论 { rule, status, evidence, note }；不传则返回规则骨架。",
+                },
                 "focus": {"type": "string", "description": "可选：本次复盘聚焦点。"},
             },
             "required": ["character_card", "recent_dialogue"],
@@ -1282,7 +1328,19 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 "character_card": {"type": "object", "description": "本体角色卡：性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹。"},
                 "max_turns": {"type": "integer", "default": REVIEW_MAX_TURNS, "description": "最多保留的对话轮次（1–20）。"},
                 "character_name": {"type": "string", "description": "可选：按记录携带的角色名（lanlan_name）过滤，多角色环境避免串对话；不传则不过滤。"},
-                "findings": {"type": "array", "items": {"type": "object"}, "description": "可选：本体已判断的逐条结论 { rule, status, evidence, note }；不传则返回规则骨架。"},
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "rule": {"type": "string", "enum": list(REVIEW_RULES.keys())},
+                            "status": {"type": "string", "enum": list(REVIEW_STATUS)},
+                            "evidence": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                    },
+                    "description": "可选：本体已判断的逐条结论 { rule, status, evidence, note }；不传则返回规则骨架。",
+                },
                 "focus": {"type": "string", "description": "可选：本次复盘聚焦点。"},
             },
             "required": ["character_card"],
@@ -1327,6 +1385,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         if isinstance(records, Err):
             return Err(SdkError(f"读取最近对话失败: {records.error}"))
 
+        total_records = len(records or [])
         collected: List[Tuple[Optional[float], str, str]] = []
         for record in (records or []):
             if target_name is not None:
@@ -1349,7 +1408,15 @@ class CompanionReviewerPlugin(NekoPluginBase):
         )
         recent = collected[-max_turns:]
         dialogue = [{"role": role, "turn": None, "content": content} for _, role, content in recent]
-        return self._run_review(character_card, dialogue, findings, focus)
+        result = self._run_review(character_card, dialogue, findings, focus)
+        # 读不到可审校轮次时不静默成功：区分总线为空与记录全被过滤，在 issues 注明。
+        if result.is_ok() and not recent:
+            if total_records == 0:
+                reason = "总线当前无对话记录；可改用 review_dialogue 由本体传入对话。"
+            else:
+                reason = f"{total_records} 条记录经角色名 / 角色标签 / 空文本过滤后，无可审校轮次。"
+            result.value["issues"].append({"index": -1, "reason": reason})
+        return result
 
     # ── 摘要投影 ──
 
