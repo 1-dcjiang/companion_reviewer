@@ -1328,3 +1328,161 @@ async def test_delete_wrong_scope_reports_not_found() -> None:
     assert wrong.is_err()
     assert "未找到记录" in str(wrong.error)
 
+
+# ── 本体 private persona 自读（MemoryClient.get_persona）─────────────────────
+
+class _FakePersonaEntry:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.source = "character_card"
+        self.protected = False
+        self.suppressed = False
+
+
+class _FakePersonaSection:
+    def __init__(self, entity: str, entries: list[_FakePersonaEntry]) -> None:
+        self.entity = entity
+        self.entries = entries
+
+
+class _FakePersona:
+    def __init__(self, sections: list[_FakePersonaSection]) -> None:
+        self.sections = sections
+
+
+class _FakeMemoryClient:
+    """假 MemoryClient：返回给定 persona，记录入参 target 便于断言。"""
+
+    def __init__(self, persona: _FakePersona) -> None:
+        self._persona = persona
+        self.last_target: Any = None
+
+    async def get_persona(self, *, target: Any) -> Any:
+        self.last_target = target
+        return Ok(self._persona)
+
+
+def _install_persona(plugin: CompanionReviewerPlugin, persona: _FakePersona) -> _FakeMemoryClient:
+    client = _FakeMemoryClient(persona)
+    plugin._memory_client = lambda: client  # type: ignore[method-assign]
+    return client
+
+
+def _full_persona() -> _FakePersona:
+    return _FakePersona([
+        _FakePersonaSection("persona", [_FakePersonaEntry("温柔但有底线的陪伴者")]),
+        _FakePersonaSection("core_need", [_FakePersonaEntry("希望被理解和陪伴")]),
+        _FakePersonaSection("origin", [_FakePersonaEntry("想留在在意的人身边")]),
+        _FakePersonaSection("preference", [_FakePersonaEntry("偏爱安静陪伴，不喜欢争吵")]),
+        _FakePersonaSection("boundary", [_FakePersonaEntry("不替用户做人生决定")]),
+        _FakePersonaSection("relation", [_FakePersonaEntry("亲密但平等的陪伴关系")]),
+        _FakePersonaSection("arc", [_FakePersonaEntry("从拘谨熟络到稳定陪伴")]),
+    ])
+
+
+@pytest.mark.plugin_unit
+async def test_persona_card_projects_sections_and_aggregates() -> None:
+    """persona 快照按 entity 投影，条目文本聚合到 persona 键。"""
+    plugin = _review_plugin()
+    persona = _FakePersona([
+        _FakePersonaSection("persona", [_FakePersonaEntry("温柔有底线")]),
+        _FakePersonaSection("core_need", [_FakePersonaEntry("希望被理解")]),
+    ])
+
+    card = plugin._persona_to_card(persona)
+
+    assert card["core_need"] == "希望被理解"
+    assert card["persona"] == "温柔有底线；希望被理解"
+
+
+@pytest.mark.plugin_unit
+async def test_review_dialogue_loads_persona_when_card_missing() -> None:
+    """未传角色卡时按角色名自读 private persona，全基线项命中、无缺口。"""
+    plugin = _review_plugin()
+    client = _install_persona(plugin, _full_persona())
+
+    result = await plugin.review_dialogue(character_name="小兰", recent_dialogue=DIALOGUE)
+
+    assert result.is_ok()
+    assert result.value["baseline_gaps"] == []
+    assert client.last_target.kind == "private"
+    assert client.last_target.character == "小兰"
+
+
+@pytest.mark.plugin_unit
+async def test_review_dialogue_empty_persona_returns_err() -> None:
+    """本体返回空 persona 时转结构化 Err，不把空骨架当全部通过。"""
+    plugin = _review_plugin()
+    _install_persona(plugin, _FakePersona([]))
+
+    result = await plugin.review_dialogue(character_name="小兰", recent_dialogue=DIALOGUE)
+
+    assert result.is_err()
+    assert "角色卡为空" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_review_dialogue_missing_name_returns_err() -> None:
+    """未传角色卡且缺角色名时返回明确 Err。"""
+    plugin = _review_plugin()
+
+    result = await plugin.review_dialogue(recent_dialogue=DIALOGUE)
+
+    assert result.is_err()
+    assert "character_name" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_review_dialogue_persona_read_failure_returns_err() -> None:
+    """persona 读取失败转结构化 Err，不抛原生异常。"""
+    plugin = _review_plugin()
+
+    class _Failing:
+        async def get_persona(self, *, target: Any) -> Any:
+            return Err(SdkError("persona unavailable", code="CAPABILITY_UNAVAILABLE"))
+
+    plugin._memory_client = lambda: _Failing()  # type: ignore[method-assign]
+
+    result = await plugin.review_dialogue(character_name="小兰", recent_dialogue=DIALOGUE)
+
+    assert result.is_err()
+    assert "读取角色卡失败" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_loads_persona_when_card_missing() -> None:
+    """review_recent 未传角色卡时按角色名自读 persona，对话仍取自总线。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([
+        _FakeConversation("user_message", "有点累"),
+        _FakeConversation("assistant_message", "我在呢"),
+    ]))
+    _install_persona(plugin, _full_persona())
+
+    result = await plugin.review_recent(character_name="小兰")
+
+    assert result.is_ok()
+    assert [turn["role"] for turn in result.value["dialogue"]] == ["user", "character"]
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_explicit_card_takes_precedence() -> None:
+    """已传入角色卡时不调用 memory 自读。"""
+    plugin = _review_plugin()
+    plugin.ctx.bus = _FakeBus(_FakeConversations([
+        _FakeConversation("user_message", "有点累"),
+    ]))
+    called = {"n": 0}
+
+    class _Spy:
+        async def get_persona(self, *, target: Any) -> Any:
+            called["n"] += 1
+            return Ok(_FakePersona([]))
+
+    plugin._memory_client = lambda: _Spy()  # type: ignore[method-assign]
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_ok()
+    assert called["n"] == 0
+

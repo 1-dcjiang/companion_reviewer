@@ -84,7 +84,7 @@ companion_reviewer/
 | 入口 id | 作用 |
 | --- | --- |
 | `review_dialogue` | 对照角色卡与最近对话（由本体传入），按 R1–R14 输出逐条审校意见（状态 / 证据 / 提示）+ 总体印象；不写存储。 |
-| `review_recent` | 尝试经宿主 `bus.conversations` 直读最近对话后复用同一套审校；可选 `character_name` 按记录携带的角色名（`lanlan_name`）过滤，多角色环境不串对话；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。角色卡仍由本体传入；上游新 SDK 的 `MemoryClient.get_persona` 本地副本尚未移植，当前不调用（见第七节）。 |
+| `review_recent` | 尝试经宿主 `bus.conversations` 直读最近对话后复用同一套审校；可选 `character_name` 既按记录携带的角色名（`lanlan_name`）过滤对话，也用于未传角色卡时自读本体 private persona；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。角色卡可由本体传入，也可缺省由插件经 `MemoryClient.get_persona` 自读（见第五节、第七节）。 |
 
 **触发时机**：本体按需主动召唤定向复盘，或攒若干轮后批量复盘；不挂每轮回复
 链路，不增加单轮延迟。纯客观知识问答、任务执行型对话、无角色关系承载的写作
@@ -168,10 +168,17 @@ review_input:
   focus: "可选：本次复盘聚焦点"
 ```
 
-`review_recent` 入参：`character_card`（必填）、`max_turns`（可选，默认 20）、
-`character_name`（可选，按 `lanlan_name` 过滤）、`findings`、`focus`；不再传
+`review_recent` 入参：`character_card`（可选；不传时按 `character_name` 自读本体
+private persona）、`max_turns`（可选，默认 20）、`character_name`（可选，按
+`lanlan_name` 过滤对话并作为自读角色卡的角色名）、`findings`、`focus`；不再传
 `recent_dialogue`，对话由插件经宿主总线读取。先多取一些再按角色 / 文本过滤，
 最后截取最近 `max_turns` 轮。
+
+**角色卡自读**：未传 `character_card` 时，插件用 `MemoryClient(self.ctx).get_persona(target=MemoryTarget.private(角色名))`
+拉取本角色 private persona 快照，按 `entity` 投影为角色卡（条目文本拼接），另聚合一份
+全量条目文本到 `persona` 键。自读仍是只读：不回写、不回填、不落盘，persona 文本仅本轮
+返回。scoped 目标本体不支持，返回 `CAPABILITY_UNAVAILABLE`；读不到条目或传输失败转
+结构化 `Err`，不抛原生异常。
 
 **角色标签归一化**：`user_message` 归为 `user`；
 `assistant` / `assistant_message` / `reply` / `proactive_reply` 归为 `character`；
@@ -255,10 +262,12 @@ review_result:
   reason。注意：上游当前版本 `bus.conversations.*` 走消息面，暂不在权限闸门检查范围
   （无审计条目）；被检查的对话读取仅 `conversations_v2.get_reply` / `get_interaction`，
   消息面读取的拒绝（`CAPABILITY_NOT_GRANTED`）是后续阶段规划，尚未实现。
-- persona 读取：上游最新 SDK 已导出 `MemoryClient`，经 `MemoryClient(self.ctx).get_persona(target=...)`
-  调用，归属 `memory:read` 权限；私有目标可用，scoped 目标返回 `CAPABILITY_UNAVAILABLE`。
-  本地开发副本版本落后、尚未移植该客户端。本插件当前不调用 persona 读取，角色卡仍由
-  本体传入；待本地副本对齐新 SDK 后，再评估是否改为插件自读角色卡。
+- persona 读取：上游最新 SDK 导出 `MemoryClient`，经
+  `MemoryClient(self.ctx).get_persona(target=MemoryTarget.private(角色名))` 调用，
+  归属 `memory:read` 权限；私有目标可用，scoped 目标返回 `CAPABILITY_UNAVAILABLE`。
+  本插件已接入自读：未传角色卡时按角色名拉取 private persona 并投影为角色卡；
+  `memory:read` 已在清单 `[permissions.ask]` 声明并写 reason。真实 persona RPC 需在
+  本体插件进程内授权环境联调；本地脚本未注入插件进程队列时，该路径正确转结构化 `Err`。
 
 ### 受限能力处置（SDK 接口缺口）
 
@@ -273,7 +282,7 @@ review_result:
 | 按角色名过滤 | `conversations.get` 无角色过滤参数 | 插件侧逐条比对记录自带的 `lanlan_name` | 无法在总线层提前裁剪，多取再筛；待原生角色参数到位后替换 |
 | 按时间排序 | `get` 无 `order` / 排序参数 | 插件侧按记录 `timestamp` 正序（旧→新），缺时间戳排末尾，再截最近 N 轮 | 无时间戳记录只能保相对顺序；无法按其他字段排序；待原生排序参数到位后替换 |
 | 列举范围收紧 | `store.keys` 只接单前缀 `LIKE prefix%`，无正则 / 多前缀 | 本插件只写三类型段 key（`rec:trace:` / `rec:gap:` / `rec:snapshot:`），列举按这三个类型前缀各扫一次、合并去重；无旧版无类型段存量，不做公共前缀兜底 | 仍需逐条 `get` 后在内存按类型 / 作用域 / 阶段过滤；按作用域索引或前缀下沉属后续优化（见已知限制） |
-| 角色卡读取 | 上游新 SDK 已导出 `MemoryClient`（经 `MemoryClient(self.ctx).get_persona(target=...)` 调用，私有目标可用、scoped 目标返 `CAPABILITY_UNAVAILABLE`），本地开发副本版本落后、未移植该客户端 | 角色卡由本体经入参传入 | 暂无法插件自读角色卡；待本地副本对齐新 SDK 后评估改为自读 |
+| 角色卡读取 | 上游 SDK 导出 `MemoryClient`（经 `MemoryClient(self.ctx).get_persona(target=...)` 调用，私有目标可用、scoped 目标返 `CAPABILITY_UNAVAILABLE`） | 未传角色卡时按角色名自读 private persona 并投影；本体传入角色卡时优先沿用传入值，不调 memory 自读 | 仅 private 目标可用；persona 条目按 `entity` 宽松投影，基线别名未命中时仍记缺口，不代填 |
 | 读对话权限 | 上游新 SDK 权限目录已登记 `plugin_sdk.main_agent.conversations:read`（高敏感）；当前 `bus.conversations.*` 走消息面、暂不在闸门检查范围 | 清单 `[permissions.ask]` 声明该权限并写 reason，用于隐私披露与未来闸门落地对齐；插件不自行判权 | 消息面读取的拒绝（`CAPABILITY_NOT_GRANTED`）尚未实现；被拒操作的异常类型转换见下表 B |
 | 作用域三字段注入 | 入口上下文不提供当前会话主体 | 三字段由调用方传入，插件做必填 + 严格等值校验 | 无法插件自动注入主体；待上下文提供会话主体后改为插件注入 |
 
@@ -283,7 +292,7 @@ review_result:
 | --- | --- | --- |
 | 轮次真实编号 | 记录无本体序号，本地自造序号会冒充真实轮次，误导本体；`turn` 恒为 `null`，定位靠返回列表位置 | SDK 对话记录携带真实轮次序号后，再回填 `turn` |
 | 旧数据一次性迁移 | 本插件从未写过旧单 key 格式、当前无存量历史数据，兼容承诺无实际对象；代码也不解析旧 key 结构 | 确需接入存量旧数据时，先人工核对旧结构，再补一次性迁移脚本 |
-| 权限异常类型转换 | 上游新 SDK 已有 `PermissionDeniedError` / `CAPABILITY_UNAVAILABLE`，但本地开发副本版本落后、插件未导入；运行时拦截归宿主闸门，插件不自行判权 | 本地副本对齐新 SDK 后，再把被权限拒绝 / 能力不可用的操作转成结构化 `Err` |
+| 权限异常类型转换 | SDK 已有 `PermissionDeniedError` / `CAPABILITY_UNAVAILABLE`；插件不自行判权，运行时拦截归宿主闸门，只把传输 / 能力失败归一为结构化 `Err` | 宿主闸门对消息面 `conversations.*`、memory 读取补齐拒绝审计后，再细化错误码与降级提示 |
 | 破坏性入口面板专属 | 当前 SDK 入口装饰器无 `agent_auto` / 面板专属类别（`EntryKind` 仅 service/action/hook/custom/lifecycle/consumer/timer/chat_command），`delete_record` / `purge_anchor` 仍是模型可调的共用入口；作用域隔离为软约束，只能防漏填 / 填错，防不了故意填他人主体 | 宿主提供面板专属 / 人工确认入口标记后，再把删除、清理入口改为非模型直调 |
 | 总线返回顺序联调 | 缺时间戳记录的排序方向依赖总线实际返回顺序（新到旧还是旧到新），本地旧 SDK 无法联调；当前按时间戳正序、缺时间戳排末尾 | 宿主联调确认总线顺序后，再决定缺时间戳记录是保原序还是排末尾 |
 
@@ -311,7 +320,7 @@ review_result:
 ## 八、验证状态
 
 - 入口 `__init__.py` 已通过 `python -m py_compile` 语法检查；仓库 `.venv` 内
-  共 **65** 个确定性单元测试全部通过：护栏 40 个（作用域三字段必填与隔离、并发写
+  共 **73** 个确定性单元测试全部通过：护栏 40 个（作用域三字段必填与隔离、并发写
   不丢、并发同阶段快照收敛、读失败不清空、跨域删除拒绝、TTL 解析、完整字段返回、
   锚点校验、summary 与 anchors 元素校验、字段长度裁剪、emotion 归一、retained
   标记与里程碑豁免、过期清理、不可序列化内容拒绝、写入缺域拒绝、跨域快照互不覆盖、
@@ -319,16 +328,22 @@ review_result:
   长度约束、快照删旧列举失败保留新记录、显式关闭跳过扫描、删除作用域不符统一报
   未找到、生命周期启动计数 / 启动读失败 Err / 显式关闭尊重与未指定兜底 / 关闭
   返回 Ok 等），
-  审校 23 个（规则骨架全覆盖并透出 title / basis / checkpoint / signals / hint、
+  审校 30 个（规则骨架全覆盖并透出 title / basis / checkpoint / signals / hint、
   合法结论补 group 与元数据、非法 / 不可哈希 rule 进 issues、结构非法拒绝、
   基线缺项标注、长文本裁剪、对话超上限截断、角色标签归一化与非字符串跳过、
   turn 非数字归一为 null、findings 上限与同规则去重、嵌套卡片别名、summary 未判断
   规则标注、review_recent 能力探测、总线归一化、角色名过滤、非字符串角色名拒绝、
   Ok 包装结果解包、总线读取异常转结构化 Err、空总线 / 全过滤 issues 提示、
-  按时间戳排序与缺时间戳排末尾），
-  另 2 个清单冒烟测试（清单 id / entry、`conversations:read` 权限声明与 reason）；
-  按宿主 CI 的 ruff 配置检查通过。
-- 尚未在本体宿主内做端到端联调；锚点存在性校验、本体状态联动（条目被合并 / 归档 /
-  抑制后侧车孤儿清理）留待接入通道后补充。
+  按时间戳排序与缺时间戳排末尾；persona 自读 7 条：投影单元、对话审校自读全基线
+  命中、空 persona 返 Err、缺角色名返 Err、读取失败返 Err、recent 无卡自读、
+  显式传入卡片优先不调 memory），
+  另 3 个清单冒烟测试（清单 id / entry、`conversations:read` 权限声明与 reason、
+  `memory:read` 权限声明与 reason）；按宿主 CI 的 ruff 配置检查通过。
+- 本体实例化联调已跑通：用真实 `PluginContext` + 真实 SDK 基类实例化插件，
+  `on_startup` Ok、`record_trace` 写入真实 PluginStore、`list_records` 读回一致、
+  `review_dialogue` 输出 14 条 findings、`review_recent` 经总线取到记录；
+  persona / conversations 真实 RPC 需在本体插件进程内授权环境验证，本地脚本未注入
+  进程队列时，对应路径正确转结构化 `Err`、入口不崩。锚点存在性校验、本体状态联动
+  （条目被合并 / 归档 / 抑制后侧车孤儿清理）留待接入通道后补充。
 - 本版每条记录独立存储键；早期单 key `sidecar_records` 结构未做迁移（见上表 B），
   当前无存量历史数据；确需接入旧数据时再补一次性迁移脚本。

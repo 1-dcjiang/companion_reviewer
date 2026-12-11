@@ -39,6 +39,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from plugin.sdk.plugin import (
     Err,
+    MemoryClient,
+    MemoryTarget,
     NekoPluginBase,
     Ok,
     SdkError,
@@ -89,6 +91,9 @@ REVIEW_MAX_TEXT = 1000
 MAX_CARD_KEYS = 40
 MAX_STEP_DEPTH = 4
 MAX_STEP_KEYS = 12
+# 自读本体 persona 快照时，条目数量与单条文本长度上限。
+PERSONA_MAX_ENTRIES = 200
+PERSONA_ENTRY_LEN = 1000
 
 # 本体会话记录的角色标签归一化。宿主侧 turn_type 取值见本体
 # ``agent_event_bus`` / ``turn``：用户侧 user_message，角色侧
@@ -1068,6 +1073,65 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
     # ── B. 只读审校层 ──
 
+    def _persona_to_card(self, persona: Any) -> Dict[str, Any]:
+        """把本体 private persona 快照投影成审校层角色卡 dict。
+
+        每个 section 的 ``entity`` 作为键，其 entries 文本拼接为值；另聚合一份
+        全量条目文本到 ``persona`` 键，保证基线 persona 项可检出。只读投影，不回写。
+        """
+        sections = getattr(persona, "sections", None) or []
+        card: Dict[str, Any] = {}
+        all_entries: List[str] = []
+        for section in sections:
+            entity = getattr(section, "entity", None)
+            entries = getattr(section, "entries", None) or []
+            texts: List[str] = []
+            for entry in entries[:PERSONA_MAX_ENTRIES]:
+                text = getattr(entry, "text", None)
+                if isinstance(text, str) and text.strip():
+                    texts.append(text.strip()[:PERSONA_ENTRY_LEN])
+            if isinstance(entity, str) and entity.strip() and texts:
+                card[entity.strip()] = "；".join(texts)
+                all_entries.extend(texts)
+        if all_entries:
+            card["persona"] = "；".join(all_entries)[:MAX_TEXT_LEN]
+        return card
+
+    def _memory_client(self) -> MemoryClient:
+        """构造 MemoryClient；抽出成方法便于测试替换假实现。"""
+        return MemoryClient(self.ctx)
+
+    async def _load_persona_card(
+        self, character_name: Any
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """通过 MemoryClient 自读本角色 private persona，投影成角色卡。
+
+        仅本轮内存使用，不落盘、不存副本；读取失败转结构化 Err，不抛原生异常。
+        """
+        if not isinstance(character_name, str) or not character_name.strip():
+            return None, "未提供 character_card，且缺少 character_name，无法自读角色卡"
+        name = character_name.strip()
+        try:
+            target = MemoryTarget.private(name)
+            client = self._memory_client()
+            result = await client.get_persona(target=target)
+        except SdkError as exc:
+            return None, f"读取角色卡失败: {exc}"
+        if isinstance(result, Err):
+            return None, f"读取角色卡失败: {result.error}"
+        card = self._persona_to_card(result.value)
+        if not card:
+            return None, "角色卡为空：本体未返回可审校的 persona 条目"
+        return card, None
+
+    async def _resolve_card(
+        self, character_card: Any, character_name: Any
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """优先沿用调用方传入的角色卡；未传时按角色名自读本体 persona。"""
+        if isinstance(character_card, dict):
+            return character_card, None
+        return await self._load_persona_card(character_name)
+
     @staticmethod
     def _role_label(role: Any) -> Optional[str]:
         """把宿主 / SDK 角色标签归一化为 user / character；其余返回 None。
@@ -1282,7 +1346,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
         input_schema={
             "type": "object",
             "properties": {
-                "character_card": {"type": "object", "description": "本体角色卡：性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹。"},
+                "character_card": {"type": "object", "description": "可选：本体角色卡（性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹）；不传时按 character_name 自读本体 private persona。"},
+                "character_name": {"type": "string", "description": "可选：自读角色卡所用的角色名（lanlan_name）；未传 character_card 时必填。"},
                 "recent_dialogue": {"type": "array", "items": {"type": "object"}, "description": "最近若干轮：{ role: user|character, turn: n, content }；仅本轮内存使用，不落盘。"},
                 "findings": {
                     "type": "array",
@@ -1299,19 +1364,23 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 },
                 "focus": {"type": "string", "description": "可选：本次复盘聚焦点。"},
             },
-            "required": ["character_card", "recent_dialogue"],
+            "required": ["recent_dialogue"],
         },
         llm_result_fields=["summary", "baseline_gaps", "dialogue", "findings", "issues", "disclaimer"],
     )
     async def review_dialogue(
         self,
-        character_card: Any,
-        recent_dialogue: Any,
+        character_card: Any = None,
+        recent_dialogue: Any = None,
         findings: Any = None,
         focus: Any = None,
+        character_name: Any = None,
         **_,
     ):
-        return self._run_review(character_card, recent_dialogue, findings, focus)
+        card, err = await self._resolve_card(character_card, character_name)
+        if err:
+            return Err(SdkError(err))
+        return self._run_review(card, recent_dialogue, findings, focus)
 
     @plugin_entry(
         id="review_recent",
@@ -1325,9 +1394,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
         input_schema={
             "type": "object",
             "properties": {
-                "character_card": {"type": "object", "description": "本体角色卡：性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹。"},
+                "character_card": {"type": "object", "description": "可选：本体角色卡（性格底色、核心诉求、出发点、偏好、边界、关系定位、既有轨迹）；不传时按 character_name 自读本体 private persona。"},
                 "max_turns": {"type": "integer", "default": REVIEW_MAX_TURNS, "description": "最多保留的对话轮次（1–20）。"},
-                "character_name": {"type": "string", "description": "可选：按记录携带的角色名（lanlan_name）过滤，多角色环境避免串对话；不传则不过滤。"},
+                "character_name": {"type": "string", "description": "可选：角色名（lanlan_name），既用于按记录过滤对话，也用于未传 character_card 时自读本体 persona；不传则不过滤且需传入角色卡。"},
                 "findings": {
                     "type": "array",
                     "items": {
@@ -1343,13 +1412,13 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 },
                 "focus": {"type": "string", "description": "可选：本次复盘聚焦点。"},
             },
-            "required": ["character_card"],
+            "required": [],
         },
         llm_result_fields=["summary", "baseline_gaps", "dialogue", "findings", "issues", "disclaimer"],
     )
     async def review_recent(
         self,
-        character_card: Any,
+        character_card: Any = None,
         max_turns: Any = REVIEW_MAX_TURNS,
         character_name: Any = None,
         findings: Any = None,
@@ -1370,6 +1439,11 @@ class CompanionReviewerPlugin(NekoPluginBase):
         if character_name is not None and not isinstance(character_name, str):
             return Err(SdkError("character_name 必须是字符串"))
         target_name = character_name.strip().lower() if isinstance(character_name, str) and character_name.strip() else None
+
+        # 角色卡：优先沿用调用方传入；未传时按角色名自读本体 private persona。
+        card, card_err = await self._resolve_card(character_card, character_name)
+        if card_err:
+            return Err(SdkError(card_err))
 
         # 先多取一些再过滤：未知角色 / 空文本 / 其他角色会被丢弃，避免有效轮数
         # 明显少于请求值；最后仍截取最近 max_turns 轮。
@@ -1408,7 +1482,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         )
         recent = collected[-max_turns:]
         dialogue = [{"role": role, "turn": None, "content": content} for _, role, content in recent]
-        result = self._run_review(character_card, dialogue, findings, focus)
+        result = self._run_review(card, dialogue, findings, focus)
         # 读不到可审校轮次时不静默成功：区分总线为空与记录全被过滤，在 issues 注明。
         if result.is_ok() and not recent:
             if total_records == 0:
