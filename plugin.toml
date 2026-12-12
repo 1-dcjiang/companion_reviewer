@@ -3,7 +3,7 @@ id = "companion_reviewer"
 name = "陪伴角色审校"
 description = "记忆护栏侧车记录（学习轨迹、复述缺口、阶段快照）+ 只读角色表现审校（R1–R14 守界与共鸣）。只存插件自己的独立存储，以本体条目 id 关联；审校层不回写角色卡、不回填记忆、不改写回复。"
 short_description = "记忆护栏侧车记录 + 只读角色表现审校：守界初心与边界，共鸣共同体与情绪承接；不写本体记忆条目，不回写角色卡。"
-version = "0.2.9"
+version = "0.2.10"
 entry = "plugin.plugins.companion_reviewer:CompanionReviewerPlugin"
 
 [plugin.author]
