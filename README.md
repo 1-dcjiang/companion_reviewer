@@ -84,7 +84,7 @@ companion_reviewer/
 | 入口 id | 作用 |
 | --- | --- |
 | `review_dialogue` | 对照角色卡与最近对话（由本体传入），按 R1–R14 输出逐条审校意见（状态 / 证据 / 提示）+ 总体印象；不写存储。 |
-| `review_recent` | 尝试经宿主 `bus.conversations` 直读最近对话后复用同一套审校；可选 `character_name` 既按记录携带的角色名（`lanlan_name`）过滤对话，也用于未传角色卡时自读本体 private persona；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。角色卡可由本体传入，也可缺省由插件经 `MemoryClient.get_persona` 自读（见第五节、第七节）。 |
+| `review_recent` | 尝试经宿主总线直读最近对话后复用同一套审校；默认按宿主角色过滤对话，宿主角色已知时传入不一致的 `character_name` 会被拒绝；未传角色名时用宿主角色兜底，宿主未知才允许显式传入并在结果标注「角色名来自调用方」。角色卡可由本体传入，也可缺省由插件经 `MemoryClient.get_persona` 自读（见第五节、第七节）；宿主未提供会话读取能力时返回 `Err`，退回 `review_dialogue` 传入路径。 |
 
 **触发时机**：本体按需主动召唤定向复盘，或攒若干轮后批量复盘；不挂每轮回复
 链路，不增加单轮延迟。纯客观知识问答、任务执行型对话、无角色关系承载的写作
@@ -103,7 +103,7 @@ companion_reviewer/
   "subject_kind": "作用域主体类型（private 私聊 / group 群聊 / topic 主题，外部渠道预留枚举，当前本体暂无对应场景）",
   "subject_id": "作用域主体 id（外部渠道接入后由宿主提供；当前无外部用户/群 id）",
   "scope": "作用域标签",
-  "lanlan_name": "隔离角色名；由宿主入口上下文注入（ctx.current_lanlan），不靠模型自报；取不到归显式 __unknown__ 桶",
+  "lanlan_name": "隔离角色名；由宿主入口上下文注入（ctx.current_lanlan），不靠模型自报；取不到时写入入口拒绝落桶，不进任何角色视图",
   "process_trace": {
     "milestone": false,
     "emotion": null,
@@ -147,11 +147,15 @@ companion_reviewer/
   `subject_id` 由模型填写、两个角色都填「user」会串记录，因此记录另落一个
   `lanlan_name` 隔离键：
   - 写入时从宿主入口上下文取角色名（`ctx.current_lanlan`，宿主在入口 scope 内
-    注入），**不读模型入参**；取不到（空 / 非字符串）归到显式 `__unknown__` 桶。
-  - `list_records` / `delete_record` / `purge_anchor` 都按当前角色名等值过滤，
-    只看 / 只删本角色名下记录；跨角色与跨作用域同样返回「未找到记录」。
-  - 老记录没有 `lanlan_name` 字段：不归任何角色，不进入角色隔离视图，待后续有
-    存量迁移条件时再补归属；本插件此前未写过旧格式、当前无历史数据。
+    注入），**不读模型入参**；取不到（空 / 非字符串）时写入入口直接返回 `Err`，
+    不落任何角色桶。
+  - 角色名比较做归一化（去空白 + 小写），落键仍存原始值；`list_records` /
+    `delete_record` / `purge_anchor` 都按当前角色名归属过滤，只看 / 只删本角色
+    名下记录；跨角色与跨作用域同样返回「未找到记录」。
+  - **legacy 历史记录**：早期记录没有 `lanlan_name` 字段，启动时统一迁移到
+    `__legacy__` 桶；这类记录不进入任何角色视图（list 看不到），仅允许
+    `delete_record` / `purge_anchor` 在作用域三字段一致时做隐私兜底清理；
+    删除 / 清理入口继续 `agent_hidden`，不让 Agent 自行清理。
   - `prune_expired` 是后台定时器，不在入口角色 scope 内、没有当前角色可绑，
     按记录自身归属做全局 TTL 回收，只回计数、不返回记录内容；角色间可见 / 可删
     隔离由上述三个入口保证。
@@ -184,11 +188,19 @@ review_input:
   focus: "可选：本次复盘聚焦点"
 ```
 
-`review_recent` 入参：`character_card`（可选；不传时按 `character_name` 自读本体
+`review_recent` 入参：`character_card`（可选；不传时按目标角色名自读本体
 private persona）、`max_turns`（可选，默认 20）、`character_name`（可选，按
-`lanlan_name` 过滤对话并作为自读角色卡的角色名）、`findings`、`focus`；不再传
-`recent_dialogue`，对话由插件经宿主总线读取。先多取一些再按角色 / 文本过滤，
-最后截取最近 `max_turns` 轮。
+角色名过滤对话并作为自读角色卡的角色名）、`findings`、`focus`；不再传
+`recent_dialogue`，对话由插件经宿主总线读取。
+
+**审校角色隔离**：目标角色名优先取宿主入口上下文注入的角色：
+- 宿主角色已知时，显式传入的 `character_name` 与宿主角色归一化（去空白 + 小写）
+  不一致即返回 `Err`，防止读到其他角色的 private persona 或把多角色对话混在一起审；
+- 未传 `character_name` 时用宿主角色兜底；宿主上下文未注入角色、又未显式传入时
+  返回 `Err`；宿主未知时允许显式传入，并在 `issues` 标注「角色名来自调用方」。
+- 对话过滤优先走新总线 `conversations_v2.get(character=...)` 服务端按角色裁剪；
+  旧面 `bus.conversations` 不可用时回退插件侧内存筛（按归一化角色名比对）。仅读取
+  最近窗口记录时，目标角色对话可能被其他角色挤出窗口，该情况在 `issues` 注明。
 
 **角色卡自读**：未传 `character_card` 时，插件用 `MemoryClient(self.ctx).get_persona(target=MemoryTarget.private(角色名))`
 拉取本角色 private persona 快照，按 `entity` 投影为角色卡（条目文本拼接），另聚合一份
@@ -270,10 +282,12 @@ review_result:
 - 反思抑制（`is_permanently_suppressed`）的排除调用点与读取新路径的过滤。
 - 召回池 tier 的全部取值、本体条目 id 的真实格式与前缀。
 - 本体是否提供按 id 查条目的通道（侧车锚点存在性校验目前未做）。
-- `bus.conversations` 直读最近对话：本地 SDK 副本提供 `conversations.get(...)`
-  入口（无 `character` / `order` / 排序等过滤参数，角色名过滤只能在插件侧按记录
-  `lanlan_name` 做），该取数路径未被现有插件生态使用，也尚未在宿主内联调；取不到
-  时由本体经 `review_dialogue` 传入，对话原文不落盘。对应权限
+- `bus.conversations` 直读最近对话：上游新总线 `conversations_v2.get(character=,
+  role=, kind=, order=, since_ts=, max_count=)` 已支持服务端角色 / 标签过滤与排序；
+  插件优先走 v2 按 `character` 下推裁剪，旧面 `bus.conversations.get(...)` 仅作
+  不可用回退（无 `character` / `order` 等过滤参数，角色名过滤在插件侧按记录
+  `lanlan_name` 内存比对）。该取数路径尚未在宿主内联调；取不到时由本体经
+  `review_dialogue` 传入，对话原文不落盘。对应权限
   `plugin_sdk.main_agent.conversations:read` 已在清单 `[permissions.ask]` 声明并写
   reason。注意：上游当前版本 `bus.conversations.*` 走消息面，暂不在权限闸门检查范围
   （无审计条目）；被检查的对话读取仅 `conversations_v2.get_reply` / `get_interaction`，
@@ -295,8 +309,8 @@ review_result:
 
 | 受限能力 | SDK 现状 | 下位替代（当前实现） | 仍做不到 / 待升级 |
 | --- | --- | --- | --- |
-| 按角色名过滤 | `conversations.get` 无角色过滤参数 | 插件侧逐条比对记录自带的 `lanlan_name` | 无法在总线层提前裁剪，多取再筛；待原生角色参数到位后替换 |
-| 按时间排序 | `get` 无 `order` / 排序参数 | 插件侧按记录 `timestamp` 正序（旧→新），缺时间戳排末尾，再截最近 N 轮 | 无时间戳记录只能保相对顺序；无法按其他字段排序；待原生排序参数到位后替换 |
+| 按角色名过滤 | v2 总线 `get(character=...)` 支持服务端角色过滤；旧面 `conversations.get` 无角色参数 | 优先 v2 服务端按角色裁剪；旧面 / 回退时插件侧逐条比对记录自带的 `lanlan_name`（归一化） | v2 不可用时才多取再筛；旧面无角色参数，无法在总线层提前裁剪 |
+| 按时间排序 | v2 总线 `get(order=, since_ts=)` 支持排序；旧面无 `order` / 排序参数 | 优先 v2 排序；回退旧面时插件侧按记录 `timestamp` / `observed_at` 正序（旧→新），缺时间戳排末尾，再截最近 N 轮 | 旧面无时间戳记录只能保相对顺序；无法按其他字段排序 |
 | 列举范围收紧 | `store.keys` 只接单前缀 `LIKE prefix%`，无正则 / 多前缀 | 本插件只写三类型段 key（`rec:trace:` / `rec:gap:` / `rec:snapshot:`），列举按这三个类型前缀各扫一次、合并去重；无旧版无类型段存量，不做公共前缀兜底 | 仍需逐条 `get` 后在内存按类型 / 作用域 / 阶段过滤；按作用域索引或前缀下沉属后续优化（见已知限制） |
 | 角色卡读取 | 上游 SDK 导出 `MemoryClient`（经 `MemoryClient(self.ctx).get_persona(target=...)` 调用，私有目标可用、scoped 目标返 `CAPABILITY_UNAVAILABLE`） | 未传角色卡时按角色名自读 private persona 并投影；本体传入角色卡时优先沿用传入值，不调 memory 自读 | 仅 private 目标可用；persona 条目按 `entity` 宽松投影，基线别名未命中时仍记缺口，不代填 |
 | 读对话权限 | 上游新 SDK 权限目录已登记 `plugin_sdk.main_agent.conversations:read`（高敏感）；当前 `bus.conversations.*` 走消息面、暂不在闸门检查范围 | 清单 `[permissions.ask]` 声明该权限并写 reason，用于隐私披露与未来闸门落地对齐；插件不自行判权 | 消息面读取的拒绝（`CAPABILITY_NOT_GRANTED`）尚未实现；被拒操作的异常类型转换见下表 B |
@@ -307,7 +321,8 @@ review_result:
 | 受限能力 | 放弃下位替代的原因 | 重新补充的触发条件 |
 | --- | --- | --- |
 | 轮次真实编号 | 记录无本体序号，本地自造序号会冒充真实轮次，误导本体；`turn` 恒为 `null`，定位靠返回列表位置 | SDK 对话记录携带真实轮次序号后，再回填 `turn` |
-| 旧数据一次性迁移 | 本插件从未写过旧单 key 格式、当前无存量历史数据，兼容承诺无实际对象；代码也不解析旧 key 结构 | 确需接入存量旧数据时，先人工核对旧结构，再补一次性迁移脚本 |
+| 旧数据一次性迁移 | 启动时已把缺 `lanlan_name` 的历史记录归到 `__legacy__` 桶；本插件从未写过旧单 key 格式，无存量可迁 | 确需接入更早的旧格式数据时，先人工核对旧结构，再补一次性迁移脚本与归属规则 |
+| 插件清理面板（hosted-ui） | 删除 / 清理入口对 Agent 隐藏后，插件自身无面板 / UI，用户没有一手清理入口；SDK 虽有 `[plugin.ui.panel]` hosted-ui 机制，但需写 `.tsx` 前端面板并随宿主前端构建，属独立前端工程，本轮不做 | 后续补前端面板；在那之前可手动经入口调用清理（入口 id、入参同第三节，非 Agent 通道需带 `lanlan_name` 与作用域三字段） |
 | 权限异常类型转换 | SDK 已有 `PermissionDeniedError` / `CAPABILITY_UNAVAILABLE`；插件不自行判权，运行时拦截归宿主闸门，只把传输 / 能力失败归一为结构化 `Err` | 宿主闸门对消息面 `conversations.*`、memory 读取补齐拒绝审计后，再细化错误码与降级提示 |
 | 总线返回顺序联调 | 缺时间戳记录的排序方向依赖总线实际返回顺序（新到旧还是旧到新），本地旧 SDK 无法联调；当前按时间戳正序、缺时间戳排末尾 | 宿主联调确认总线顺序后，再决定缺时间戳记录是保原序还是排末尾 |
 
@@ -336,9 +351,10 @@ review_result:
 ## 八、验证状态
 
 - 入口 `__init__.py` 已通过 `python -m py_compile` 语法检查；仓库 `.venv` 内
-  共 **78** 个确定性单元测试全部通过：护栏 44 个（作用域三字段必填与隔离、角色名
-  隔离写入 / 按角色 list / 删除与清理跨角色拒绝、legacy 记录不进隔离视图、缺角色名
-  归 unknown 桶、并发写
+  共 **89** 个确定性单元测试全部通过：护栏 49 个（作用域三字段必填与隔离、角色名
+  隔离写入 / 按角色 list / 删除与清理跨角色拒绝、缺角色名写入拒绝不落桶、legacy
+  记录不进视图且作用域一致可兜底清理 / 跨作用域仍拒绝、启动迁移归 legacy 桶、
+  角色名大小写与空白归一归属、host_ctx 生产路径取角色名、并发写
   不丢、并发同阶段快照收敛、读失败不清空、跨域删除拒绝、TTL 解析、完整字段返回、
   锚点校验、summary 与 anchors 元素校验、字段长度裁剪、emotion 归一、retained
   标记与里程碑豁免、过期清理、不可序列化内容拒绝、写入缺域拒绝、跨域快照互不覆盖、
@@ -346,14 +362,16 @@ review_result:
   长度约束、快照删旧列举失败保留新记录、显式关闭跳过扫描、删除作用域不符统一报
   未找到、生命周期启动计数 / 启动读失败 Err / 显式关闭尊重与未指定兜底 / 关闭
   返回 Ok 等），
-  审校 30 个（规则骨架全覆盖并透出 title / basis / checkpoint / signals / hint、
+  审校 36 个（规则骨架全覆盖并透出 title / basis / checkpoint / signals / hint、
   合法结论补 group 与元数据、非法 / 不可哈希 rule 进 issues、结构非法拒绝、
   基线缺项标注、长文本裁剪、对话超上限截断、角色标签归一化与非字符串跳过、
   turn 非数字归一为 null、findings 上限与同规则去重、嵌套卡片别名、summary 未判断
   规则标注、review_recent 能力探测、总线归一化、角色名过滤、非字符串角色名拒绝、
   Ok 包装结果解包、总线读取异常转结构化 Err、空总线 / 全过滤 issues 提示、
-  按时间戳排序与缺时间戳排末尾；persona 自读 7 条：投影单元、对话审校自读全基线
-  命中、空 persona 返 Err、缺角色名返 Err、读取失败返 Err、recent 无卡自读、
+  按时间戳排序与缺时间戳排末尾；角色隔离：宿主已知传入不一致拒绝、宿主未知显式
+  传入标注「角色名来自调用方」、跨角色对话不混入、大小写变体归一放行、非 dict
+  卡片类型拒绝、v2 总线角色过滤优先；persona 自读 7 条：投影单元、对话审校自读
+  全基线命中、空 persona 返 Err、缺角色名返 Err、读取失败返 Err、recent 无卡自读、
   显式传入卡片优先不调 memory），
   另 4 个清单冒烟测试（清单 id / entry、`conversations:read` 权限声明与 reason、
   `memory:read` 权限声明与 reason、删除 / 清理入口 `agent_hidden=True` 可见性断言，
@@ -365,5 +383,6 @@ review_result:
   进程队列时，对应路径正确转结构化 `Err`、入口不崩。锚点存在性校验、本体状态联动
   （条目被合并 / 归档 / 抑制后侧车孤儿清理）留待接入通道后补充。
 - 本版每条记录独立存储键；早期单 key `sidecar_records` 结构未做迁移（见上表 B），
-  当前无存量历史数据；缺 `lanlan_name` 的老记录不归任何角色、不进隔离视图，确需接入
-  旧数据时再补一次性迁移脚本与归属规则。
+  当前无存量历史数据；缺 `lanlan_name` 的老记录启动时归到 `__legacy__` 桶，不进任何
+  角色视图，仅允许删除 / 清理入口在作用域一致时兜底清理；确需接入更早旧格式数据时
+  再补一次性迁移脚本与归属规则。

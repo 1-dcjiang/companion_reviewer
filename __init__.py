@@ -74,8 +74,11 @@ MAX_ANCHOR_REF_LEN = 120
 MAX_STEP_KEY_LEN = 80
 # 角色名隔离键长度上限；角色名由宿主入口上下文注入，不靠模型自报。
 MAX_LANLAN_LEN = 120
-# 取不到当前角色名时归到的显式 unknown 桶；该桶记录不进入任何角色隔离视图。
+# 运行时缺角色上下文的占位：仅用于读侧兜底，写入入口取不到角色名会直接拒绝，不落此桶。
 UNKNOWN_LANLAN = "__unknown__"
+# 历史无归属记录的迁移桶：早期记录没有 lanlan_name 字段，启动时归到该桶；
+# 不进入任何角色视图，仅允许在作用域一致时由删除 / 清理入口做隐私兜底清理。
+LEGACY_LANLAN = "__legacy__"
 
 # ── B. 只读审校层常量 ──────────────────────────────────────────────────────
 
@@ -357,12 +360,18 @@ class CompanionReviewerPlugin(NekoPluginBase):
             out[field] = value.strip()
         return out, None
 
-    def _current_lanlan(self) -> str:
-        """取当前入口角色名；取不到归显式 unknown 桶。
+    @staticmethod
+    def _norm_lanlan(name: Any) -> str:
+        """角色名归一化：去空白 + 小写，用于等值比较；落键仍存原始值。"""
+        if not isinstance(name, str):
+            return ""
+        return name.strip().lower()
+
+    def _raw_host_lanlan(self) -> Optional[str]:
+        """取宿主入口上下文注入的角色名；上下文未知返回 ``None``（不回填占位）。
 
         角色名由宿主在入口执行 scope 内注入（``current_lanlan``），不读模型入参，
-        避免两个角色都自填 "user" 而串记录。定时器回调不在入口 scope 内，
-        此时角色名为空，记录落到 unknown 桶。
+        避免两个角色都自填 "user" 而串记录。
         """
         host_ctx = getattr(self, "_host_ctx", None) or self.ctx
         raw = getattr(host_ctx, "current_lanlan", None)
@@ -370,7 +379,33 @@ class CompanionReviewerPlugin(NekoPluginBase):
             raw = raw.strip()
             if raw:
                 return raw[:MAX_LANLAN_LEN]
-        return UNKNOWN_LANLAN
+        return None
+
+    def _current_lanlan(self) -> str:
+        """当前入口角色名；上下文未知归 ``UNKNOWN_LANLAN``（仅读侧兜底，不用于写入落键）。"""
+        return self._raw_host_lanlan() or UNKNOWN_LANLAN
+
+    def _require_host_lanlan(self) -> Tuple[Optional[str], Optional[str]]:
+        """写入入口取宿主角色名；上下文缺少角色名时拒绝落键（不落 unknown 桶）。"""
+        name = self._raw_host_lanlan()
+        if name is None:
+            return None, "当前上下文缺少角色名，无法登记护栏记录"
+        return name, None
+
+    def _lanlan_owned(self, record: Dict[str, Any], current_lanlan: str) -> bool:
+        """记录角色名是否归当前角色（归一化比较）；legacy / unknown 不归属任何角色。"""
+        return self._norm_lanlan(record.get("lanlan_name")) == self._norm_lanlan(current_lanlan)
+
+    @staticmethod
+    def _is_legacy_record(record: Dict[str, Any]) -> bool:
+        """无归属历史记录：缺字段、空值或已归 ``LEGACY_LANLAN`` 桶。
+
+        这类记录不进入任何角色视图，仅在作用域一致时由删除 / 清理入口做隐私兜底清理。
+        """
+        name = record.get("lanlan_name")
+        if name in (None, ""):
+            return True
+        return CompanionReviewerPlugin._norm_lanlan(name) == CompanionReviewerPlugin._norm_lanlan(LEGACY_LANLAN)
 
     @classmethod
     def _clip_step_value(cls, value: Any, depth: int = 0) -> Any:
@@ -510,11 +545,27 @@ class CompanionReviewerPlugin(NekoPluginBase):
             self.store.enabled = True
             self.logger.info("CompanionReviewer store force-enabled at startup")
         try:
-            records, _ = await self._iter_records()
+            records, failed = await self._iter_records()
         except SdkError as exc:
             return Err(SdkError(f"启动读取侧车失败: {exc}"))
-        self.logger.info("CompanionReviewer started, {} sidecar records", len(records))
-        return Ok({"status": "running", "records": len(records)})
+        # 历史无归属记录（早期记录没有 lanlan_name 字段）归到 legacy 桶：
+        # 不进任何角色视图，仅允许删除 / 清理入口在作用域一致时兜底清理。
+        migrated = 0
+        async with self._rw_lock:
+            for key, record in records:
+                if self._is_legacy_record(record):
+                    record["lanlan_name"] = LEGACY_LANLAN
+                    record["updated_at"] = _now_iso()
+                    try:
+                        await self._set_record(record)
+                        migrated += 1
+                    except SdkError as mig_exc:
+                        self.logger.warning("迁移 legacy 记录失败 key={}: {}", key, mig_exc)
+        self.logger.info(
+            "CompanionReviewer started, {} sidecar records ({} legacy migrated)",
+            len(records), migrated,
+        )
+        return Ok({"status": "running", "records": len(records), "legacy_migrated": migrated})
 
     @staticmethod
     def _explicit_store_enabled_from_config(cfg: Any) -> Optional[bool]:
@@ -556,7 +607,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
         name="登记学习轨迹",
         description=(
             "登记一条认知形成过程（卡点、尝试、教训、总结）。过程信息存于插件侧车，"
-            "不写入本体记忆条目。emotion 仅作标注、不参与保留决策；作用域三字段必填。"
+            "不写入本体记忆条目；只记过程轨迹，不记用户偏好、事实本体条目。"
+            "emotion 仅作标注、不参与保留决策；作用域三字段必填。"
         ),
         input_schema={
             "type": "object",
@@ -596,6 +648,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
         scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
+        host_lanlan, err = self._require_host_lanlan()
+        if err:
+            return Err(SdkError(err))
         summary, err = self._check_str(summary, "summary")
         if err:
             return Err(SdkError(err))
@@ -628,7 +683,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "subject_kind": scope_fields["subject_kind"],
             "subject_id": scope_fields["subject_id"],
             "scope": scope_fields["scope"],
-            "lanlan_name": self._current_lanlan(),
+            "lanlan_name": host_lanlan,
             "process_trace": trace,
             "remember_gap": None,
             "stage_snapshot": None,
@@ -649,6 +704,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         name="登记复述缺口",
         description=(
             "登记一条未巩固缺口（含糊、跳步、未表态）。缺口不固化为稳定画像；"
+            "只记缺口标记，不记用户偏好、事实本体条目。"
             "确认信号由本体反馈链路负责，本插件只做缺口标记。"
         ),
         input_schema={
@@ -683,6 +739,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
         scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
+        host_lanlan, err = self._require_host_lanlan()
+        if err:
+            return Err(SdkError(err))
         note, err = self._check_str(note, "note", required=True, max_len=MAX_GAP_NOTE_LEN)
         if err:
             return Err(SdkError(err))
@@ -704,7 +763,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "subject_kind": scope_fields["subject_kind"],
             "subject_id": scope_fields["subject_id"],
             "scope": scope_fields["scope"],
-            "lanlan_name": self._current_lanlan(),
+            "lanlan_name": host_lanlan,
             "process_trace": None,
             "remember_gap": gap,
             "stage_snapshot": None,
@@ -725,7 +784,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
         name="登记阶段快照",
         description=(
             "登记新手态或成熟态快照。早期态不被成熟态覆盖；共情、教学、新手引导场景"
-            "可调取新手态快照。"
+            "可调取新手态快照。只记阶段快照，不记用户偏好、事实本体条目。"
         ),
         input_schema={
             "type": "object",
@@ -763,6 +822,9 @@ class CompanionReviewerPlugin(NekoPluginBase):
         scope_fields, err = self._check_scope(subject_kind, subject_id, scope)
         if err:
             return Err(SdkError(err))
+        host_lanlan, err = self._require_host_lanlan()
+        if err:
+            return Err(SdkError(err))
         if stage not in STAGES:
             return Err(SdkError(f"stage 必须是 {STAGES} 之一: {stage!r}"))
         summary, err = self._check_str(summary, "summary", required=True)
@@ -790,7 +852,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
             "subject_kind": scope_fields["subject_kind"],
             "subject_id": scope_fields["subject_id"],
             "scope": scope_fields["scope"],
-            "lanlan_name": self._current_lanlan(),
+            "lanlan_name": host_lanlan,
             "process_trace": None,
             "remember_gap": None,
             "stage_snapshot": snapshot,
@@ -819,7 +881,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                         and old.get("subject_kind") == record["subject_kind"]
                         and old.get("subject_id") == record["subject_id"]
                         and old.get("scope") == record["scope"]
-                        and old.get("lanlan_name") == record["lanlan_name"]
+                        and self._lanlan_owned(old, record["lanlan_name"])
                         and (old.get("stage_snapshot") or {}).get("stage") == stage
                         and old.get("record_id") != record["record_id"]
                     ):
@@ -907,9 +969,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 continue
             if record_kind and record.get("record_kind") != record_kind:
                 continue
-            # 角色隔离：只看当前角色名下记录；缺 lanlan_name 的 legacy 记录
-            # 不归任何角色，不进入隔离视图。
-            if record.get("lanlan_name") != current_lanlan:
+            # 角色隔离：只看当前角色名下记录；legacy 历史记录不进入任何角色视图。
+            if not self._lanlan_owned(record, current_lanlan):
                 continue
             # 三字段严格等值：查询与写入 / 删除 / 清理口径一致，
             # 杜绝只传 scope 跨主体（private 跨用户、group 跨群）返回。
@@ -968,6 +1029,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 # 属于存储故障，单条缺失才报“未找到”，二者不再混为一谈。
                 # 读取失败的坏记录进 failed，随 skipped 透传，不再被静默吞掉。
                 existing, failed = await self._iter_records()
+                current_lanlan = self._current_lanlan()
                 record: Optional[Dict[str, Any]] = None
                 record_key: Optional[str] = None
                 for key, item in existing:
@@ -977,12 +1039,13 @@ class CompanionReviewerPlugin(NekoPluginBase):
                 if record is None:
                     hint = f"（另有 {len(failed)} 条坏记录读取失败）" if failed else ""
                     return Err(SdkError(f"未找到记录{hint}"))
-                if not (
+                scope_ok = (
                     record.get("subject_kind") == scope_fields["subject_kind"]
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
-                    and record.get("lanlan_name") == self._current_lanlan()
-                ):
+                )
+                owned = self._lanlan_owned(record, current_lanlan)
+                if not (scope_ok and (owned or self._is_legacy_record(record))):
                     # 作用域 / 角色不符与记录不存在返回同一文案，避免被用来探测其他主体 id 是否存在。
                     return Err(SdkError("未找到记录"))
                 deleted = await self.store.delete(record_key)
@@ -1038,7 +1101,7 @@ class CompanionReviewerPlugin(NekoPluginBase):
                     and record.get("subject_kind") == scope_fields["subject_kind"]
                     and record.get("subject_id") == scope_fields["subject_id"]
                     and record.get("scope") == scope_fields["scope"]
-                    and record.get("lanlan_name") == current_lanlan
+                    and (self._lanlan_owned(record, current_lanlan) or self._is_legacy_record(record))
                 ]
                 purged = 0
                 skipped = len(failed)
@@ -1161,13 +1224,46 @@ class CompanionReviewerPlugin(NekoPluginBase):
             return None, "角色卡为空：本体未返回可审校的 persona 条目"
         return card, None
 
+    def _resolve_review_target(
+        self, character_name: Any
+    ) -> Tuple[Optional[str], bool, Optional[str]]:
+        """解析审校目标角色名。
+
+        返回 ``(target_name, name_from_caller, err)``：
+
+        - 宿主角色已知时，显式传入的角色名与宿主角色归一化不一致即拒绝，防止读其他角色 persona / 混审；
+        - 宿主角色未知时才允许显式传入，结果标注「角色名来自调用方」；
+        - 未传角色名时用宿主角色兜底；宿主未知且未显式传入则报错。
+        """
+        host_raw = self._raw_host_lanlan()
+        host_norm = self._norm_lanlan(host_raw)
+        explicit = character_name.strip() if isinstance(character_name, str) and character_name.strip() else None
+
+        if explicit is not None:
+            explicit_norm = self._norm_lanlan(explicit)
+            if host_raw is not None:
+                if explicit_norm != host_norm:
+                    return None, False, "传入的角色名与当前宿主角色不一致，无法审校其他角色"
+                return host_raw, False, None
+            return explicit, True, None
+
+        if host_raw is None:
+            return None, False, "缺少 character_name：宿主上下文未注入角色，且未显式传入。"
+        return host_raw, False, None
+
     async def _resolve_card(
-        self, character_card: Any, character_name: Any
+        self, character_card: Any, target_name: Any
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """优先沿用调用方传入的角色卡；未传时按角色名自读本体 persona。"""
+        """优先沿用调用方传入的角色卡；未传时按目标角色名自读本体 persona。
+
+        ``character_card`` 仅接受 ``None``（未传）或 dict；字符串 / 数组等类型
+        直接返回类型错误，不再静默当作未传而转自读。
+        """
+        if character_card is None:
+            return await self._load_persona_card(target_name)
         if isinstance(character_card, dict):
             return character_card, None
-        return await self._load_persona_card(character_name)
+        return None, "character_card 必须是对象（字典），不能是字符串 / 数组"
 
     @staticmethod
     def _role_label(role: Any) -> Optional[str]:
@@ -1414,10 +1510,20 @@ class CompanionReviewerPlugin(NekoPluginBase):
         character_name: Any = None,
         **_,
     ):
-        card, err = await self._resolve_card(character_card, character_name)
+        if character_name is not None and not isinstance(character_name, str):
+            return Err(SdkError("character_name 必须是字符串"))
+        target_name, name_from_caller, err = self._resolve_review_target(character_name)
         if err:
             return Err(SdkError(err))
-        return self._run_review(card, recent_dialogue, findings, focus)
+        card, err = await self._resolve_card(character_card, target_name)
+        if err:
+            return Err(SdkError(err))
+        result = self._run_review(card, recent_dialogue, findings, focus)
+        if result.is_ok() and name_from_caller:
+            result.value["issues"].append(
+                {"index": -1, "reason": "角色名来自调用方（宿主上下文未注入角色）。"}
+            )
+        return result
 
     @plugin_entry(
         id="review_recent",
@@ -1465,7 +1571,8 @@ class CompanionReviewerPlugin(NekoPluginBase):
         ctx = getattr(self, "ctx", None)
         bus = getattr(ctx, "bus", None) if ctx is not None else None
         conversations = getattr(bus, "conversations", None) if bus is not None else None
-        if conversations is None:
+        conversations_v2 = getattr(bus, "conversations_v2", None) if bus is not None else None
+        if conversations is None and conversations_v2 is None:
             return Err(SdkError("当前宿主未提供会话读取能力，请改用 review_dialogue 传入对话"))
         try:
             max_turns = int(max_turns)
@@ -1475,42 +1582,68 @@ class CompanionReviewerPlugin(NekoPluginBase):
 
         if character_name is not None and not isinstance(character_name, str):
             return Err(SdkError("character_name 必须是字符串"))
-        target_name = character_name.strip().lower() if isinstance(character_name, str) and character_name.strip() else None
+        target_name, name_from_caller, err = self._resolve_review_target(character_name)
+        if err:
+            return Err(SdkError(err))
 
-        # 角色卡：优先沿用调用方传入；未传时按角色名自读本体 private persona。
-        card, card_err = await self._resolve_card(character_card, character_name)
+        # 角色卡：优先沿用调用方传入；未传时按目标角色名自读本体 private persona。
+        card, card_err = await self._resolve_card(character_card, target_name)
         if card_err:
             return Err(SdkError(card_err))
 
         # 先多取一些再过滤：未知角色 / 空文本 / 其他角色会被丢弃，避免有效轮数
         # 明显少于请求值；最后仍截取最近 max_turns 轮。
         fetch_count = min(max_turns * 3, REVIEW_MAX_TURNS * 3)
-        try:
-            records = conversations.get(max_count=fetch_count)
-            if inspect.isawaitable(records):
-                records = await records
-        except Exception as exc:  # noqa: BLE001 - 读取失败转明确 Err
-            return Err(SdkError(f"读取最近对话失败: {exc}"))
+
+        # 优先 v2 总线：服务端按 character 过滤 + 排序；不可用 / 报错回退旧面内存筛。
+        records: List[Any] = []
+        used_v2 = False
+        if conversations_v2 is not None:
+            try:
+                v2_records = conversations_v2.get(
+                    character=target_name, max_count=fetch_count, order="asc"
+                )
+                if inspect.isawaitable(v2_records):
+                    v2_records = await v2_records
+                records = list(v2_records)
+                used_v2 = True
+            except Exception:  # noqa: BLE001 - v2 不可用回退旧面
+                records = []
+        if not records and conversations is not None:
+            try:
+                records = conversations.get(max_count=fetch_count)
+                if inspect.isawaitable(records):
+                    records = await records
+            except Exception as exc:  # noqa: BLE001 - 读取失败转明确 Err
+                return Err(SdkError(f"读取最近对话失败: {exc}"))
         if isinstance(records, Ok):
             records = records.value
         if isinstance(records, Err):
             return Err(SdkError(f"读取最近对话失败: {records.error}"))
+        records = list(records or [])
 
-        total_records = len(records or [])
+        target_norm = self._norm_lanlan(target_name)
+        total_records = len(records)
         collected: List[Tuple[Optional[float], str, str]] = []
-        for record in (records or []):
-            if target_name is not None:
-                record_name = getattr(record, "lanlan_name", None)
-                if not isinstance(record_name, str) or record_name.strip().lower() != target_name:
-                    continue
-            raw_role = getattr(record, "turn_type", None) or getattr(record, "type", None)
+        for record in records:
+            # 角色归属：v2 服务端已过滤，旧面 / 兜底仍按归一化角色名筛。
+            record_name = getattr(record, "character", None) or getattr(record, "lanlan_name", None)
+            if target_name is not None and (
+                not isinstance(record_name, str) or self._norm_lanlan(record_name) != target_norm
+            ):
+                continue
+            raw_role = (
+                getattr(record, "role", None)
+                or getattr(record, "turn_type", None)
+                or getattr(record, "type", None)
+            )
             role = self._role_label(raw_role)
-            content = getattr(record, "content", None)
+            content = getattr(record, "text", None) or getattr(record, "content", None)
             if role is None or not isinstance(content, str) or not content.strip():
                 continue
-            raw_ts = getattr(record, "timestamp", None)
+            raw_ts = getattr(record, "observed_at", None) or getattr(record, "timestamp", None)
             ts = raw_ts if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
-            collected.append((ts, role, content))
+            collected.append((ts, role, content.strip()))
 
         # 下位替代：总线无排序参数，插件侧按时间戳正序（旧→新，缺时间戳排末尾），
         # 取最近 max_turns 轮。记录无真实序号，turn 恒为 null。
@@ -1520,13 +1653,20 @@ class CompanionReviewerPlugin(NekoPluginBase):
         recent = collected[-max_turns:]
         dialogue = [{"role": role, "turn": None, "content": content} for _, role, content in recent]
         result = self._run_review(card, dialogue, findings, focus)
-        # 读不到可审校轮次时不静默成功：区分总线为空与记录全被过滤，在 issues 注明。
-        if result.is_ok() and not recent:
-            if total_records == 0:
-                reason = "总线当前无对话记录；可改用 review_dialogue 由本体传入对话。"
-            else:
-                reason = f"{total_records} 条记录经角色名 / 角色标签 / 空文本过滤后，无可审校轮次。"
-            result.value["issues"].append({"index": -1, "reason": reason})
+        if result.is_ok():
+            issues = result.value["issues"]
+            if name_from_caller:
+                issues.append({"index": -1, "reason": "角色名来自调用方（宿主上下文未注入角色）。"})
+            if not recent:
+                if total_records == 0:
+                    reason = "总线当前无对话记录；可改用 review_dialogue 由本体传入对话。"
+                else:
+                    reason = f"{total_records} 条记录经角色名 / 角色标签 / 空文本过滤后，无可审校轮次。"
+                issues.append({"index": -1, "reason": reason})
+            elif not used_v2 and total_records > fetch_count:
+                issues.append(
+                    {"index": -1, "reason": "仅读取最近窗口记录，目标角色对话可能被其他角色挤出窗口；建议用 v2 总线按角色过滤或改用 review_dialogue。"}
+                )
         return result
 
     # ── 摘要投影 ──

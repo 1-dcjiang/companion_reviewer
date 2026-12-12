@@ -20,7 +20,6 @@ _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
 CompanionReviewerPlugin = _MOD.CompanionReviewerPlugin
 REVIEW_RULES = _MOD.REVIEW_RULES
-UNKNOWN_LANLAN = _MOD.UNKNOWN_LANLAN
 
 PRIVATE = dict(subject_kind="private", subject_id="u1", scope="private")
 GROUP = dict(subject_kind="group", subject_id="g1", scope="group")
@@ -120,9 +119,13 @@ class _FakeConfig:
 
 
 def _plugin(store: _Store, config: Optional[_FakeConfig] = None,
-            lanlan: Optional[str] = "lanlan_A") -> CompanionReviewerPlugin:
+            lanlan: Optional[str] = "lanlan_A",
+            host_ctx: Optional[_Ctx] = None) -> CompanionReviewerPlugin:
     plugin = CompanionReviewerPlugin.__new__(CompanionReviewerPlugin)
     plugin.ctx = _Ctx(current_lanlan=lanlan)
+    # 生产路径优先取宿主上下文 _host_ctx；测试显式传入以覆盖该分支。
+    if host_ctx is not None:
+        plugin._host_ctx = host_ctx
     plugin.store = store
     plugin.logger = _Logger()
     plugin.config = config
@@ -440,24 +443,19 @@ async def test_legacy_record_not_visible_in_isolation_view() -> None:
 
 
 @pytest.mark.plugin_unit
-async def test_missing_lanlan_falls_into_unknown_bucket() -> None:
-    """取不到角色名时记录归显式 unknown 桶，具名角色视图看不到它。"""
+async def test_missing_lanlan_write_rejected() -> None:
+    """取不到角色名时写入入口直接拒绝，不落 unknown 桶。"""
     store = _Store()
     unknown_plugin = _plugin(store, lanlan=None)
-    named_plugin = _plugin(store, lanlan="lanlan_A")
 
     saved = await unknown_plugin.record_trace(
         anchor_kind="fact", anchor_id="a1", summary="无角色上下文", **PRIVATE,
     )
-    assert saved.is_ok()
+    assert saved.is_err()
+    assert "角色名" in str(saved.error)
 
-    full = await unknown_plugin.list_records(**PRIVATE, full=True)
-    assert full.value["count"] == 1
-    assert full.value["records"][0]["lanlan_name"] == UNKNOWN_LANLAN
-
-    # 具名角色看不到 unknown 桶记录。
-    named_view = await named_plugin.list_records(**PRIVATE)
-    assert named_view.value["count"] == 0
+    # 未写入任何记录，不存在 unknown 桶残留。
+    assert store.data == {}
 
 
 @pytest.mark.plugin_unit
@@ -764,10 +762,10 @@ DIALOGUE = [
 ]
 
 
-def _review_plugin() -> CompanionReviewerPlugin:
+def _review_plugin(lanlan: Optional[str] = "lanlan_A") -> CompanionReviewerPlugin:
     """审校插件不依赖持久化：store 置 None，验证入口不触碰存储。"""
     plugin = CompanionReviewerPlugin.__new__(CompanionReviewerPlugin)
-    plugin.ctx = _Ctx()
+    plugin.ctx = _Ctx(current_lanlan=lanlan)
     plugin.store = None
     plugin.logger = _Logger()
     return plugin
@@ -1064,7 +1062,7 @@ async def test_review_recent_without_bus_returns_err() -> None:
 @pytest.mark.plugin_unit
 async def test_review_recent_reads_bus_and_normalizes() -> None:
     """假 bus 取回的对话归一化后进入审校；角色卡仍由本体传入。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
     plugin.ctx.bus = _FakeBus(_FakeConversations([
         _FakeConversation("user_message", "最近有点累"),
         _FakeConversation("assistant_message", "我在呢"),
@@ -1082,7 +1080,7 @@ async def test_review_recent_reads_bus_and_normalizes() -> None:
 @pytest.mark.plugin_unit
 async def test_review_recent_filters_by_character_name() -> None:
     """传入角色名时按 lanlan_name 过滤，多角色环境不串对话。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
     plugin.ctx.bus = _FakeBus(_FakeConversations([
         _FakeConversation("user_message", "给小兰的话", lanlan_name="小兰"),
         _FakeConversation("assistant_message", "小兰回应", lanlan_name="小兰"),
@@ -1129,7 +1127,7 @@ class _RaisingConversations:
 @pytest.mark.plugin_unit
 async def test_review_recent_unwraps_ok_result() -> None:
     """Ok 包装的总线结果被解包，对话正常进入审校。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
     plugin.ctx.bus = _FakeBus(_OkConversations([
         _FakeConversation("user_message", "有点累"),
         _FakeConversation("assistant_message", "我在呢"),
@@ -1156,7 +1154,7 @@ async def test_review_recent_bus_exception_returns_err() -> None:
 @pytest.mark.plugin_unit
 async def test_review_recent_sorts_by_timestamp() -> None:
     """总线无排序参数：插件侧按时间戳倒序取最近 N，输出恢复旧→新；缺时间戳排末尾。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
     plugin.ctx.bus = _FakeBus(_FakeConversations([
         _FakeConversation("assistant_message", "第三轮", timestamp=3),
         _FakeConversation("user_message", "第一轮", timestamp=1),
@@ -1487,7 +1485,7 @@ async def test_persona_card_projects_sections_and_aggregates() -> None:
 @pytest.mark.plugin_unit
 async def test_review_dialogue_loads_persona_when_card_missing() -> None:
     """未传角色卡时按角色名自读 private persona，全基线项命中、无缺口。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
     client = _install_persona(plugin, _full_persona())
 
     result = await plugin.review_dialogue(character_name="小兰", recent_dialogue=DIALOGUE)
@@ -1501,7 +1499,7 @@ async def test_review_dialogue_loads_persona_when_card_missing() -> None:
 @pytest.mark.plugin_unit
 async def test_review_dialogue_empty_persona_returns_err() -> None:
     """本体返回空 persona 时转结构化 Err，不把空骨架当全部通过。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
     _install_persona(plugin, _FakePersona([]))
 
     result = await plugin.review_dialogue(character_name="小兰", recent_dialogue=DIALOGUE)
@@ -1512,8 +1510,8 @@ async def test_review_dialogue_empty_persona_returns_err() -> None:
 
 @pytest.mark.plugin_unit
 async def test_review_dialogue_missing_name_returns_err() -> None:
-    """未传角色卡且缺角色名时返回明确 Err。"""
-    plugin = _review_plugin()
+    """宿主未注入角色且未传 character_name 时返回明确 Err。"""
+    plugin = _review_plugin(lanlan=None)
 
     result = await plugin.review_dialogue(recent_dialogue=DIALOGUE)
 
@@ -1524,7 +1522,7 @@ async def test_review_dialogue_missing_name_returns_err() -> None:
 @pytest.mark.plugin_unit
 async def test_review_dialogue_persona_read_failure_returns_err() -> None:
     """persona 读取失败转结构化 Err，不抛原生异常。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
 
     class _Failing:
         async def get_persona(self, *, target: Any) -> Any:
@@ -1541,7 +1539,7 @@ async def test_review_dialogue_persona_read_failure_returns_err() -> None:
 @pytest.mark.plugin_unit
 async def test_review_recent_loads_persona_when_card_missing() -> None:
     """review_recent 未传角色卡时按角色名自读 persona，对话仍取自总线。"""
-    plugin = _review_plugin()
+    plugin = _review_plugin(lanlan="小兰")
     plugin.ctx.bus = _FakeBus(_FakeConversations([
         _FakeConversation("user_message", "有点累"),
         _FakeConversation("assistant_message", "我在呢"),
@@ -1574,4 +1572,190 @@ async def test_review_recent_explicit_card_takes_precedence() -> None:
 
     assert result.is_ok()
     assert called["n"] == 0
+
+
+# ── v0.2.9：角色隔离补齐 / legacy 兜底清理 / 归一化匹配 ──────────────────────
+
+
+@pytest.mark.plugin_unit
+def test_host_ctx_takes_precedence_for_lanlan() -> None:
+    """生产路径角色名优先取宿主上下文 _host_ctx，而非兜底 ctx。"""
+    store = _Store()
+    host = _Ctx(current_lanlan="from_host")
+    plugin = _plugin(store, lanlan="from_ctx", host_ctx=host)
+    assert plugin._raw_host_lanlan() == "from_host"
+    assert plugin._current_lanlan() == "from_host"
+
+
+@pytest.mark.plugin_unit
+async def test_legacy_record_can_be_cleaned_by_scope() -> None:
+    """legacy 历史记录不进角色视图，但作用域一致时可被删除 / 清理兜底移除。"""
+    legacy = {
+        "record_id": "legacy1", "anchor_kind": "fact", "anchor_id": "a1",
+        "record_kind": "gap", "subject_kind": "private", "subject_id": "u1",
+        "scope": "private", "lanlan_name": None,
+        "remember_gap": {"note": "旧数据"},
+    }
+    store = _Store({"rec:gap:legacy1": legacy})
+    plugin = _plugin(store, lanlan="lanlan_A")
+
+    # 具名角色视图看不到 legacy。
+    listing = await plugin.list_records(**PRIVATE)
+    assert listing.value["count"] == 0
+
+    # 作用域一致可删除兜底。
+    deleted = await plugin.delete_record("legacy1", **PRIVATE)
+    assert deleted.is_ok()
+    assert "rec:gap:legacy1" not in store.data
+
+
+@pytest.mark.plugin_unit
+async def test_legacy_record_not_deleted_other_scope() -> None:
+    """legacy 记录仅在作用域一致时兜底清理；跨主体 / 跨群仍删不掉。"""
+    legacy = {
+        "record_id": "legacy1", "anchor_kind": "fact", "anchor_id": "a1",
+        "record_kind": "gap", "subject_kind": "private", "subject_id": "u1",
+        "scope": "private", "lanlan_name": None,
+        "remember_gap": {"note": "旧数据"},
+    }
+    store = _Store({"rec:gap:legacy1": legacy})
+    plugin = _plugin(store, lanlan="lanlan_A")
+    other = dict(subject_kind="private", subject_id="u2", scope="private")
+
+    deleted = await plugin.delete_record("legacy1", **other)
+    assert deleted.is_err()
+    assert "rec:gap:legacy1" in store.data
+
+
+@pytest.mark.plugin_unit
+async def test_on_startup_migrates_legacy_records() -> None:
+    """启动时把缺角色字段的历史记录归到 legacy 桶，不进任何角色视图。"""
+    legacy = {
+        "record_id": "legacy1", "anchor_kind": "fact", "anchor_id": "a1",
+        "record_kind": "gap", "subject_kind": "private", "subject_id": "u1",
+        "scope": "private", "remember_gap": {"note": "旧数据"},
+    }
+    store = _Store({"rec:gap:legacy1": legacy})
+    plugin = _plugin(store, config=_FakeConfig({}))
+
+    result = await plugin.on_startup()
+    assert result.is_ok()
+    assert result.value["legacy_migrated"] == 1
+    migrated = store.data["rec:gap:legacy1"]
+    assert migrated["lanlan_name"] == _MOD.LEGACY_LANLAN
+
+
+@pytest.mark.plugin_unit
+async def test_lanlan_match_is_case_insensitive() -> None:
+    """角色名大小写 / 空白差异归一化后归属同一角色，落键仍存原始值。"""
+    store = _Store()
+    plugin = _plugin(store, lanlan="Lanlan_A")
+    saved = await plugin.record_trace(
+        anchor_kind="fact", anchor_id="a1", summary="x", **PRIVATE,
+    )
+    assert saved.is_ok()
+
+    listing = await plugin.list_records(**PRIVATE, full=True)
+    assert listing.value["count"] == 1
+    assert listing.value["records"][0]["lanlan_name"] == "Lanlan_A"
+
+
+@pytest.mark.plugin_unit
+async def test_review_rejects_inconsistent_caller_name() -> None:
+    """宿主角色已知时，传入其他角色名即拒绝，防止读别角色 persona / 混审。"""
+    plugin = _review_plugin(lanlan="lanlan_A")
+    result = await plugin.review_dialogue(character_name="小兰", recent_dialogue=DIALOGUE)
+    assert result.is_err()
+    assert "不一致" in str(result.error)
+
+
+@pytest.mark.plugin_unit
+async def test_review_marks_caller_name_when_host_unknown() -> None:
+    """宿主未注入角色时允许显式传入，并在结果标注角色名来自调用方。"""
+    plugin = _review_plugin(lanlan=None)
+    _install_persona(plugin, _full_persona())
+
+    result = await plugin.review_dialogue(character_name="小兰", recent_dialogue=DIALOGUE)
+
+    assert result.is_ok()
+    assert any("角色名来自调用方" in item["reason"] for item in result.value["issues"])
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_isolated_by_host_role() -> None:
+    """review_recent 默认按宿主角色过滤，其他角色对话不混入审校。"""
+    plugin = _review_plugin(lanlan="lanlan_A")
+    plugin.ctx.bus = _FakeBus(_FakeConversations([
+        _FakeConversation("user_message", "给 B 的话", lanlan_name="lanlan_B"),
+        _FakeConversation("assistant_message", "B 回应", lanlan_name="lanlan_B"),
+    ]))
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+    assert result.is_ok()
+    assert result.value["dialogue"] == []
+
+
+@pytest.mark.plugin_unit
+async def test_review_accepts_matching_case_variant() -> None:
+    """宿主角色名大小写变体归一化后视为一致，审校放行。"""
+    plugin = _review_plugin(lanlan="Lanlan_A")
+    result = await plugin.review_dialogue(
+        character_card=CARD_FULL, character_name="lanlan_a", recent_dialogue=DIALOGUE,
+    )
+    assert result.is_ok()
+
+
+@pytest.mark.plugin_unit
+async def test_review_rejects_non_dict_card() -> None:
+    """character_card 传字符串 / 数组等非对象类型返回类型错误，不静默转自读。"""
+    plugin = _review_plugin()
+    result = await plugin.review_dialogue(
+        character_card=["not", "dict"], recent_dialogue=DIALOGUE,
+    )
+    assert result.is_err()
+    assert "对象" in str(result.error)
+
+
+class _FakeV2Conversation:
+    def __init__(self, character: str, role: str, text: str) -> None:
+        self.character = character
+        self.role = role
+        self.text = text
+        self.observed_at = None
+
+
+class _FakeV2Conversations:
+    def __init__(self) -> None:
+        self.calls: List[Dict[str, Any]] = []
+
+    async def get(
+        self, *, character: Optional[str] = None, role: Optional[str] = None,
+        kind: Optional[str] = None, max_count: int = 50, order: str = "asc",
+        since_ts: Optional[float] = None, timeout: float = 5.0,
+    ) -> List[_FakeV2Conversation]:
+        self.calls.append({"character": character, "max_count": max_count, "order": order})
+        return [
+            _FakeV2Conversation(character, "user_message", "有点累"),
+            _FakeV2Conversation(character, "assistant_message", "我在呢"),
+        ]
+
+
+class _FakeBusWithV2:
+    def __init__(self, v2: _FakeV2Conversations) -> None:
+        self.conversations = _FakeConversations([])
+        self.conversations_v2 = v2
+
+
+@pytest.mark.plugin_unit
+async def test_review_recent_prefers_v2_character_filter() -> None:
+    """v2 总线可用时服务端按 character 过滤，回退旧面内存筛。"""
+    plugin = _review_plugin(lanlan="小兰")
+    v2 = _FakeV2Conversations()
+    plugin.ctx.bus = _FakeBusWithV2(v2)
+
+    result = await plugin.review_recent(character_card=CARD_FULL)
+
+    assert result.is_ok()
+    assert [turn["content"] for turn in result.value["dialogue"]] == ["有点累", "我在呢"]
+    assert v2.calls[0]["character"] == "小兰"
 
