@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import pathlib
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import pytest
 from plugin.sdk.plugin import Err, Ok, SdkError
